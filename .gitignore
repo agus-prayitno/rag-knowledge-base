@@ -21,7 +21,4 @@ dist-ssr
 *.sln
 *.sw?
 .env
-
-.agents/**
-AGENTS.md
-skills-lock.json
+coverage/
