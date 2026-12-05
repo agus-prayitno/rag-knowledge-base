@@ -45,6 +45,14 @@ function parseMcpArguments(name: ToolName, args: unknown): Record<string, unknow
 }
 async function writeSse(raw: { write(text: string): boolean; once(event: 'drain', listener: () => void): void }, text: string): Promise<void> { if (!raw.write(text)) await new Promise<void>((resolve) => raw.once('drain', resolve)); }
 
+/** Aborts when the client goes away before the response finished. Call `dispose` when the handler settles. */
+function watchDisconnect(raw: { writableEnded: boolean; on(event: 'close', listener: () => void): unknown; off(event: 'close', listener: () => void): unknown }) {
+  const controller = new AbortController();
+  const onClose = () => { if (!raw.writableEnded) controller.abort(); };
+  raw.on('close', onClose);
+  return { signal: controller.signal, dispose: () => { raw.off('close', onClose); } };
+}
+
 export function jiraBaseUrlFromEnv(env: NodeJS.ProcessEnv): string | null {
   const value = env.JIRA_BASE_URL?.trim();
   if (!value) return null;
@@ -67,7 +75,7 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
   app.get('/api/rag/health', async () => ({ status: 'ok', embeddingConfigured: Boolean(process.env.GEMINI_API_KEY) }));
   app.get('/api/rag/config', async (): Promise<PublicConfig> => ({ jiraBaseUrl: jiraBaseUrlFromEnv(env) }));
   app.get('/api/rag/documents', async () => ({ documents: await service.documents() }));
-  app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest', { schema: { body: { type: 'object', additionalProperties: false, required: ['files'], properties: { files: { type: 'array', minItems: 1, items: ingestFileSchema } } } } }, async (request, reply) => { const result = await service.batch(request.body.files as Parameters<RagService['batch']>[0]); reply.code(result.has_failures ? 207 : 200); return result; });
+  app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest', { schema: { body: { type: 'object', additionalProperties: false, required: ['files'], properties: { files: { type: 'array', minItems: 1, items: ingestFileSchema } } } } }, async (request, reply) => { const watch = watchDisconnect(reply.raw); try { const result = await service.batch(request.body.files as Parameters<RagService['batch']>[0], watch.signal); reply.code(result.has_failures ? 207 : 200); return result; } finally { watch.dispose(); } });
   app.post<{ Body: { source_path: string } }>('/api/rag/delete', { schema: { body: { type: 'object', additionalProperties: false, required: ['source_path'], properties: { source_path: sourcePathSchema } } } }, async (request) => service.delete(request.body.source_path));
   app.post<{ Body: { source_path: string; tag: string | null } }>('/api/rag/tag', { schema: { body: { type: 'object', additionalProperties: false, required: ['source_path', 'tag'], properties: { source_path: sourcePathSchema, tag: tagSchema } } } }, async (request) => service.tag(request.body.source_path, request.body.tag));
   app.post<{ Body: { question: string; top_k?: number } }>('/api/rag/chat', { schema: { body: { type: 'object', additionalProperties: false, required: ['question'], properties: { question: { type: 'string', minLength: 1, maxLength: 20_000 }, top_k: { type: 'integer', minimum: 1, maximum: 20 } } } } }, async (request, reply) => {
@@ -89,12 +97,14 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
     if (body.method === 'ping') return { jsonrpc: '2.0', id: body.id, result: {} };
     if (body.method === 'initialize') return { jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'rag-knowledge-base', version: '1.0.0' } } };
     if (body.method === 'tools/call') {
+      let watch: ReturnType<typeof watchDisconnect> | undefined;
       try {
         const name = body.params?.name; if (typeof name !== 'string' || !Object.hasOwn(toolDefinitions, name)) throw validationError(`Unknown tool: ${typeof name === 'string' ? name : ''}`);
         const args = parseMcpArguments(name as ToolName, body.params?.arguments); let result: unknown;
-        switch (name as ToolName) { case 'search_knowledge_base': result = await service.chat(args.question as string, args.top_k as number | undefined); break; case 'ingest_document': result = await service.ingest(args as unknown as Parameters<RagService['ingest']>[0]); break; case 'set_document_tag': result = await service.tag(args.source_path as string, args.tag as string | null); break; case 'delete_document': result = await service.delete(args.source_path as string); break; }
+        if (name === 'search_knowledge_base' || name === 'ingest_document') watch = watchDisconnect(reply.raw);
+        switch (name as ToolName) { case 'search_knowledge_base': result = await service.chat(args.question as string, args.top_k as number | undefined, watch?.signal); break; case 'ingest_document': result = await service.ingest(args as unknown as Parameters<RagService['ingest']>[0], watch?.signal); break; case 'set_document_tag': result = await service.tag(args.source_path as string, args.tag as string | null); break; case 'delete_document': result = await service.delete(args.source_path as string); break; }
         return { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify(result) }], isError: false } };
-      } catch (error) { return { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }], isError: true } }; }
+      } catch (error) { return { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }], isError: true } }; } finally { watch?.dispose(); }
     }
     reply.code(404); return { jsonrpc: '2.0', id: body.id, error: { code: -32601, message: 'Method not found' } };
   });

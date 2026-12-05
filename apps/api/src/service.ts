@@ -17,12 +17,32 @@ import {
   type SetTagResult,
   type SseEvent,
 } from '@rag/domain';
+import { PrioritySemaphore, type Priority } from './concurrency.js';
+import { ProviderError, noopLogger, sleep, type ProviderLogger } from './provider.js';
 import type { Point, Repository } from './repository.js';
+
+export interface EmbedOptions {
+  signal?: AbortSignal;
+  priority?: Priority;
+}
+
+export interface RagServiceOptions {
+  firstTokenTimeoutMs?: number;
+  idleTimeoutMs?: number;
+  logger?: ProviderLogger;
+}
+
+export interface GeminiEmbedderOptions {
+  key?: string;
+  timeoutMs?: number;
+  concurrency?: number;
+  logger?: ProviderLogger;
+}
 
 export interface Embedder {
   readonly dimensions: number;
   readonly configured: boolean;
-  embed(texts: string[]): Promise<number[][]>;
+  embed(texts: string[], options?: EmbedOptions): Promise<number[][]>;
 }
 
 interface GeminiEmbeddingResponse {
@@ -33,24 +53,112 @@ interface GeminiGenerationResponse {
   candidates?: Array<{ content?: { parts?: Array<{ text?: unknown }> } }>;
 }
 
+type AttemptResult =
+  | { ok: true; values: number[] }
+  | { ok: false; cause: 'timeout' | 'status' | 'network'; status?: number; retryable: boolean; retryAfter?: string | null };
+
+const MAX_RETRY_AFTER_MS = 5000;
+
+export function retryDelayMs(retryAfter: string | null | undefined): number {
+  if (retryAfter && /^\d+$/.test(retryAfter.trim())) {
+    return Math.min(Number(retryAfter.trim()) * 1000, MAX_RETRY_AFTER_MS);
+  }
+  return 500 + Math.random() * 500;
+}
+
 export class GeminiEmbedder implements Embedder {
   readonly dimensions = 1536;
+  private readonly key: string | undefined;
+  private readonly timeoutMs: number;
+  private readonly logger: ProviderLogger;
+  private readonly slots: PrioritySemaphore;
 
-  constructor(private readonly key = process.env.GEMINI_API_KEY) {}
+  constructor(options: GeminiEmbedderOptions = {}) {
+    this.key = 'key' in options ? options.key : process.env.GEMINI_API_KEY;
+    this.timeoutMs = options.timeoutMs ?? 15000;
+    this.logger = options.logger ?? noopLogger;
+    this.slots = new PrioritySemaphore(options.concurrency ?? 4);
+  }
 
   get configured(): boolean {
     return Boolean(this.key);
   }
 
-  async embed(texts: string[]): Promise<number[][]> {
+  async embed(texts: string[], options: EmbedOptions = {}): Promise<number[][]> {
     const key = this.key;
     if (!key) throw new Error('GEMINI_API_KEY not configured');
 
-    return Promise.all(texts.map(async (text) => {
+    // One controller per call: the first final failure cancels the sibling texts.
+    const sibling = new AbortController();
+    const signal = options.signal ? AbortSignal.any([options.signal, sibling.signal]) : sibling.signal;
+    const priority = options.priority ?? 'bulk';
+    let failure: unknown;
+    // Runs while the failing attempt still holds its slot, so no queued text can start first.
+    const fail = (error: ProviderError) => {
+      if (failure !== undefined) return;
+      failure = error;
+      sibling.abort(error);
+    };
+
+    const settled = await Promise.allSettled(texts.map((text) => this.embedText(key, text, priority, signal, fail)));
+
+    const vectors: number[][] = [];
+    for (const result of settled) {
+      if (result.status === 'fulfilled') vectors.push(result.value);
+    }
+    if (vectors.length === texts.length) return vectors;
+    if (failure !== undefined) throw failure;
+    throw options.signal?.reason ?? new Error('Embedding cancelled');
+  }
+
+  private async embedText(key: string, text: string, priority: Priority, signal: AbortSignal, fail: (error: ProviderError) => void): Promise<number[]> {
+    for (let attempt = 1; ; attempt += 1) {
+      const release = await this.slots.acquire(priority, signal);
+      const startedAt = performance.now();
+      let result: AttemptResult;
+      try {
+        signal.throwIfAborted();
+        result = await this.attempt(key, text, signal);
+      } catch (error) {
+        release();
+        throw error;
+      }
+      if (result.ok) { release(); return result.values; }
+
+      const willRetry = result.retryable && attempt === 1;
+      this.logger.warn({
+        op: 'embed',
+        phase: 'request',
+        attempt,
+        cause: result.cause,
+        outcome: willRetry ? 'retry' : 'failed',
+        elapsed_ms: Math.round(performance.now() - startedAt),
+        ...(result.status === undefined ? {} : { status: result.status }),
+      }, 'Gemini embedding attempt failed');
+
+      if (!willRetry) {
+        const error = result.cause === 'timeout'
+          ? new ProviderError('timeout', 'embed', this.timeoutMs)
+          : new ProviderError(result.status === 429 ? 'rate_limited' : 'failed', 'embed');
+        fail(error);
+        release();
+        throw error;
+      }
+      release(); // the slot is free during the backoff
+      await sleep(retryDelayMs(result.retryAfter), signal);
+    }
+  }
+
+  /** One HTTP attempt. Throws the abort reason when the caller or a sibling cancelled it. */
+  private async attempt(key: string, text: string, signal: AbortSignal): Promise<AttemptResult> {
+    const timer = new AbortController();
+    const timeout = setTimeout(() => timer.abort(), this.timeoutMs);
+    try {
       const response = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/gemini-embedding-2:embedContent?key=${encodeURIComponent(key)}`,
         {
           method: 'POST',
+          signal: AbortSignal.any([signal, timer.signal]),
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             content: { parts: [{ text }] },
@@ -58,13 +166,30 @@ export class GeminiEmbedder implements Embedder {
           }),
         },
       );
+      if (!response.ok) {
+        const status = response.status;
+        void response.body?.cancel().catch(() => undefined);
+        return {
+          ok: false, cause: 'status', status,
+          retryable: status === 429 || (status >= 500 && status <= 599),
+          retryAfter: response.headers.get('retry-after'),
+        };
+      }
       const body = await response.json() as GeminiEmbeddingResponse;
       const values = body.embedding?.values;
-      if (!response.ok || !Array.isArray(values) || !values.every((value) => typeof value === 'number')) {
-        throw new Error('Embedding provider request failed');
+      if (!Array.isArray(values) || !values.every((value) => typeof value === 'number')) {
+        return { ok: false, cause: 'status', status: response.status, retryable: false };
       }
-      return values;
-    }));
+      return { ok: true, values };
+    } catch (error) {
+      if (signal.aborted) throw signal.reason;
+      if (timer.signal.aborted) return { ok: false, cause: 'timeout', retryable: true };
+      // A malformed 2xx body (json() rejecting) is not a network failure.
+      if (error instanceof SyntaxError) return { ok: false, cause: 'status', retryable: false };
+      return { ok: false, cause: 'network', retryable: true };
+    } finally {
+      clearTimeout(timeout);
+    }
   }
 }
 
@@ -73,7 +198,7 @@ export class FakeEmbedder implements Embedder {
 
   constructor(readonly dimensions = 8) {}
 
-  async embed(texts: string[]): Promise<number[][]> {
+  async embed(texts: string[], _options?: EmbedOptions): Promise<number[][]> {
     return texts.map((text) => {
       const embedding = Array<number>(this.dimensions).fill(0);
       for (const character of text) embedding[character.charCodeAt(0) % this.dimensions] += 1;
@@ -87,9 +212,18 @@ export class RagService {
     private readonly repo: Repository,
     private readonly embedder: Embedder,
     public geminiKey = process.env.GEMINI_API_KEY,
-  ) {}
+    options: RagServiceOptions = {},
+  ) {
+    this.firstTokenTimeoutMs = options.firstTokenTimeoutMs ?? 20000;
+    this.idleTimeoutMs = options.idleTimeoutMs ?? 15000;
+    this.logger = options.logger ?? noopLogger;
+  }
 
-  async ingest(request: IngestCommandRequest): Promise<IngestFileResult> {
+  private readonly firstTokenTimeoutMs: number;
+  private readonly idleTimeoutMs: number;
+  private readonly logger: ProviderLogger;
+
+  async ingest(request: IngestCommandRequest, signal?: AbortSignal): Promise<IngestFileResult> {
     if (!request.content?.trim()) throw validationError('content must be non-empty string');
     if (!/\.(md|markdown|txt|text)$/i.test(request.source_path)) {
       throw unsupportedMediaTypeError('Only markdown and text files are supported');
@@ -100,7 +234,9 @@ export class RagService {
       ? deriveTag(identity.source_path)
       : request.tag === null ? null : normalizeTag(request.tag);
     const chunks = chunkText(request.content).chunks;
-    const embeddings = await this.embedder.embed(chunks.map((chunk) => chunk.text));
+    const embeddings = await this.embedder.embed(chunks.map((chunk) => chunk.text), { signal });
+    // A cancelled document must never reach the database transaction.
+    signal?.throwIfAborted();
     const points: Point[] = await Promise.all(chunks.map(async (chunk, index) => ({
       point_id: await sha256Hex(`${identity.file_id}:${chunk.index}:${chunk.text}`),
       file_id: identity.file_id,
@@ -118,13 +254,15 @@ export class RagService {
     return { ...identity, chunk_count: chunks.length, updated_at: new Date().toISOString(), tag };
   }
 
-  async batch(files: IngestCommandRequest[]): Promise<BatchSummary<IngestFileResult>> {
+  async batch(files: IngestCommandRequest[], signal?: AbortSignal): Promise<BatchSummary<IngestFileResult>> {
     const succeeded: IngestFileResult[] = [];
     const failed: Array<{ source_path: string; error: string }> = [];
     for (const file of files) {
+      if (signal?.aborted) break;
       try {
-        succeeded.push(await this.ingest(file));
+        succeeded.push(await this.ingest(file, signal));
       } catch (error) {
+        if (signal?.aborted) break;
         failed.push({ source_path: file.source_path, error: error instanceof Error ? error.message : String(error) });
       }
     }
@@ -145,9 +283,9 @@ export class RagService {
     return { file_id: identity.file_id, source_path: identity.source_path, tag: normalizedTag };
   }
 
-  async chat(question: string, topK = DEFAULT_TOP_K): Promise<ChatGenerationResult> {
+  async chat(question: string, topK = DEFAULT_TOP_K, signal?: AbortSignal): Promise<ChatGenerationResult> {
     if (!question.trim()) throw validationError('question must be non-empty string');
-    const [queryEmbedding] = await this.embedder.embed([question]);
+    const [queryEmbedding] = await this.embedder.embed([question], { signal, priority: 'interactive' });
     const hits = await this.repo.search(queryEmbedding, topK);
     const sources: ChatSource[] = hits.map((hit) => ({
       file_id: hit.file_id,
@@ -167,8 +305,9 @@ export class RagService {
   async *chatEvents(question: string, topK = DEFAULT_TOP_K, signal?: AbortSignal): AsyncGenerator<SseEvent> {
     let fallback: ChatGenerationResult;
     try {
-      fallback = await this.chat(question, topK);
+      fallback = await this.chat(question, topK, signal);
     } catch {
+      if (signal?.aborted) return;
       yield {
         event: 'error',
         data: {
@@ -178,6 +317,7 @@ export class RagService {
       };
       return;
     }
+    if (signal?.aborted) return;
     yield { event: 'sources', data: { sources: fallback.sources } };
 
     if (!this.geminiKey) {
@@ -186,15 +326,29 @@ export class RagService {
       return;
     }
 
+    // The timer controller aborts the provider request; `timedOut` says which deadline fired.
+    const timer = new AbortController();
+    const joined = signal ? AbortSignal.any([signal, timer.signal]) : timer.signal;
+    const startedAt = performance.now();
+    let timedOut: 'first_token' | 'idle' | undefined;
+    let timeout: ReturnType<typeof setTimeout> | undefined;
+    const arm = (phase: 'first_token' | 'idle', ms: number) => {
+      clearTimeout(timeout);
+      timeout = setTimeout(() => { timedOut = phase; timer.abort(); }, ms);
+    };
+    const disarm = () => clearTimeout(timeout);
+
     let emitted = false;
+    let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
       const prompt = `Answer only from excerpts:\n${fallback.sources.map((source, index) => `[${index + 1}] ${source.snippet}`).join('\n')}\nQuestion: ${question}`;
       const model = process.env.GEMINI_GENERATION_MODEL ?? 'gemini-3.5-flash-lite';
+      arm('first_token', this.firstTokenTimeoutMs);
       const response = await fetch(
         `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${encodeURIComponent(this.geminiKey)}`,
         {
           method: 'POST',
-          signal,
+          signal: joined,
           headers: { 'content-type': 'application/json' },
           body: JSON.stringify({
             contents: [{ parts: [{ text: prompt }] }],
@@ -204,11 +358,14 @@ export class RagService {
       );
       if (!response.ok || !response.body) throw new Error(`Generation provider failed (${response.status})`);
 
-      const reader = response.body.getReader();
+      reader = response.body.getReader();
       const decoder = new TextDecoder();
       let buffer = '';
       while (true) {
+        // The idle timer runs only while waiting on the provider, never while the consumer writes.
+        if (emitted) arm('idle', this.idleTimeoutMs);
         const { done, value } = await reader.read();
+        if (emitted) disarm();
         if (done) break;
 
         // Normalize only after appending: the network may split a CRLF sequence
@@ -225,6 +382,7 @@ export class RagService {
             .map((part) => typeof part.text === 'string' ? part.text : '')
             .join('');
           if (text) {
+            if (!emitted) disarm();
             emitted = true;
             yield { event: 'token', data: { text } };
           }
@@ -232,7 +390,28 @@ export class RagService {
       }
       yield { event: 'done', data: { finish_reason: 'stop' } };
     } catch (error) {
-      if (!emitted) {
+      if (signal?.aborted) return;
+      if (timedOut) {
+        const timeoutMs = timedOut === 'first_token' ? this.firstTokenTimeoutMs : this.idleTimeoutMs;
+        this.logger.warn({
+          op: 'generate', phase: timedOut, attempt: 1, cause: 'timeout', outcome: 'timeout',
+          elapsed_ms: Math.round(performance.now() - startedAt),
+        }, 'Gemini generation timed out');
+        if (timedOut === 'first_token') {
+          yield { event: 'notice', data: {
+            code: 'GENERATION_PROVIDER_ERROR',
+            message: 'Generation timed out; showing retrieved excerpts instead.',
+            reason: `No response from the generation provider within ${timeoutMs / 1000}s.`,
+          } };
+          yield { event: 'token', data: { text: fallback.answer } };
+          yield { event: 'done', data: { finish_reason: 'fallback' } };
+        } else {
+          yield { event: 'error', data: {
+            code: 'GENERATION_PROVIDER_ERROR',
+            message: `The answer stopped because the generation provider stopped responding (no data for ${timeoutMs / 1000}s).`,
+          } };
+        }
+      } else if (!emitted) {
         yield { event: 'notice', data: { code: 'GENERATION_PROVIDER_ERROR', message: 'Generation failed; showing retrieved excerpts instead.' } };
         yield { event: 'token', data: { text: fallback.answer } };
         yield { event: 'done', data: { finish_reason: 'fallback' } };
@@ -242,6 +421,9 @@ export class RagService {
           data: { code: 'GENERATION_PROVIDER_ERROR', message: error instanceof Error ? error.message : 'Generation failed' },
         };
       }
+    } finally {
+      disarm();
+      void reader?.cancel().catch(() => undefined);
     }
   }
 

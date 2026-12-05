@@ -2,11 +2,13 @@ import { fileURLToPath } from 'node:url';
 import { Pool } from 'pg';
 import { buildApp } from './app.js';
 import { PgRepository } from './repository.js';
+import { createDeferredLogger, type ProviderLogger } from './provider.js';
 import { GeminiEmbedder, RagService } from './service.js';
 
 interface ClosableApp {
   addHook(name: 'onClose', hook: () => Promise<void>): void;
   close(): Promise<unknown>;
+  log?: ProviderLogger;
   listen(options: { host: string; port: number }): Promise<unknown>;
 }
 
@@ -19,6 +21,37 @@ export function connectionStringFromEnv(env: NodeJS.ProcessEnv): string | undefi
   const port = env.DATABASE_PORT ?? '5432';
   const database = env.DATABASE_NAME ?? 'postgres';
   return `postgresql://${user}:${password}@${host}:${port}/${database}`;
+}
+
+export interface ProviderLimits {
+  embedTimeoutMs: number;
+  embedConcurrency: number;
+  firstTokenTimeoutMs: number;
+  idleTimeoutMs: number;
+}
+
+const providerLimitSettings = [
+  { key: 'embedTimeoutMs', variable: 'GEMINI_EMBED_TIMEOUT_MS', fallback: 15000, min: 1000, max: 300000 },
+  { key: 'embedConcurrency', variable: 'GEMINI_EMBED_CONCURRENCY', fallback: 4, min: 1, max: 32 },
+  { key: 'firstTokenTimeoutMs', variable: 'GEMINI_GENERATION_FIRST_TOKEN_TIMEOUT_MS', fallback: 20000, min: 1000, max: 300000 },
+  { key: 'idleTimeoutMs', variable: 'GEMINI_GENERATION_IDLE_TIMEOUT_MS', fallback: 15000, min: 1000, max: 300000 },
+] as const;
+
+/** Reads the provider limits once; an unusable value falls back to its default with a warning. */
+export function providerLimitsFromEnv(env: NodeJS.ProcessEnv): { limits: ProviderLimits; warnings: string[] } {
+  const limits = {} as ProviderLimits;
+  const warnings: string[] = [];
+  for (const { key, variable, fallback, min, max } of providerLimitSettings) {
+    const raw = env[variable]?.trim();
+    const value = raw && /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+    if (raw === undefined || raw === '') limits[key] = fallback;
+    else if (value >= min && value <= max) limits[key] = value;
+    else {
+      limits[key] = fallback;
+      warnings.push(`${variable} must be a whole number from ${min} to ${max}; using the default ${fallback}.`);
+    }
+  }
+  return { limits, warnings };
 }
 
 export function installGracefulShutdown(app: ClosableApp): () => void {
@@ -37,10 +70,18 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   const connectionString = connectionStringFromEnv(env);
   if (!connectionString) throw new Error('DATABASE_URL required (or database host, user, password).');
   if (!env.GEMINI_API_KEY && env.VITE_GEMINI_API_KEY) env.GEMINI_API_KEY = env.VITE_GEMINI_API_KEY;
-  const embedder = new GeminiEmbedder();
+  const { limits, warnings } = providerLimitsFromEnv(env);
+  const logger = createDeferredLogger();
+  const embedder = new GeminiEmbedder({ timeoutMs: limits.embedTimeoutMs, concurrency: limits.embedConcurrency, logger });
   const pool = new Pool({ connectionString, ssl: env.DATABASE_SSL === 'false' ? false : { rejectUnauthorized: false } });
   const uiRoot = fileURLToPath(new URL('../../ui/dist/', import.meta.url));
-  const app = buildApp(new RagService(new PgRepository(pool, embedder.dimensions), embedder), uiRoot, env) as unknown as ClosableApp;
+  const app = buildApp(new RagService(new PgRepository(pool, embedder.dimensions), embedder, process.env.GEMINI_API_KEY, {
+    firstTokenTimeoutMs: limits.firstTokenTimeoutMs,
+    idleTimeoutMs: limits.idleTimeoutMs,
+    logger,
+  }), uiRoot, env) as unknown as ClosableApp;
+  logger.bind(app.log);
+  for (const warning of warnings) logger.warn({}, warning);
   app.addHook('onClose', async () => pool.end());
   const removeShutdownHandlers = installGracefulShutdown(app);
   app.addHook('onClose', async () => { removeShutdownHandlers(); });
