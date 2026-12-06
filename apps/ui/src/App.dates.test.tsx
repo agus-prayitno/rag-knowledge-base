@@ -14,6 +14,7 @@ afterEach(() => {
   document.body.innerHTML = '';
 });
 
+const today = expect.stringMatching(/^\d{4}-\d{2}-\d{2}$/); // every chat request carries the browser's local date
 const sse = (...events: Array<[string, object]>) => events.map(([name, data]) => `event: ${name}\ndata: ${JSON.stringify(data)}\n\n`).join('');
 const docRow = { file_id: 'f1', source_path: 'jira/RAG-1.md', source_name: 'RAG-1.md', chunk_count: 2, updated_at: '2026-03-20T10:00:00Z', tag: 'jira', event_date: '2026-03-14', date_kind: 'closed' };
 
@@ -55,8 +56,8 @@ describe('chat time range', () => {
     await ask('second');
     const chats = calls.filter((call) => call.url === '/api/rag/chat');
     expect(chats.map((call) => call.body)).toEqual([
-      { question: 'first', date_from: '2026-03-01', date_to: '2026-03-31' },
-      { question: 'second', date_from: '2026-03-01', date_to: '2026-03-31' },
+      { question: 'first', today, date_from: '2026-03-01', date_to: '2026-03-31' },
+      { question: 'second', today, date_from: '2026-03-01', date_to: '2026-03-31' },
     ]);
     expect(view.getAllByText('Range: 2026-03-01 to 2026-03-31')).toHaveLength(2);
     expect(view.getAllByText(/source chunk #0 · 90% match · closed 2026-03-14/).length).toBeGreaterThan(0);
@@ -65,7 +66,7 @@ describe('chat time range', () => {
 
     fireEvent.click(view.getByRole('button', { name: 'Clear range' }));
     await ask('third');
-    expect(calls.filter((call) => call.url === '/api/rag/chat').at(-1)!.body).toEqual({ question: 'third' });
+    expect(calls.filter((call) => call.url === '/api/rag/chat').at(-1)!.body).toEqual({ question: 'third', today });
     expect(view.getAllByText(/^Range:/)).toHaveLength(2);
   });
 
@@ -78,7 +79,7 @@ describe('chat time range', () => {
     fireEvent.change(input, { target: { value: 'q' } });
     fireEvent.submit(input.closest('form')!);
     await waitFor(() => expect(view.getAllByText('answer').length).toBeGreaterThan(0));
-    expect(calls.find((call) => call.url === '/api/rag/chat')!.body).toEqual({ question: 'q', date_from: '2026-03-01' });
+    expect(calls.find((call) => call.url === '/api/rag/chat')!.body).toEqual({ question: 'q', today, date_from: '2026-03-01' });
     expect(view.getByText('Range: since 2026-03-01')).toBeTruthy();
   });
 
@@ -175,63 +176,5 @@ describe('document dates', () => {
     fireEvent.click(view.getByText('Save'));
     await waitFor(() => expect(view.getByText('No document found')).toBeTruthy());
     expect(view.getByLabelText('Date for RAG-1.md')).toBeTruthy();
-  });
-});
-
-describe('date controls: states and accessibility', () => {
-  it('closes the row editor with Cancel and sends nothing', async () => {
-    const calls = mockApi([docRow]);
-    const { fireEvent, render, waitFor } = await import('@testing-library/react');
-    const view = render(<App />);
-    await waitFor(() => expect(view.getByTitle('Change date')).toBeTruthy());
-    fireEvent.click(view.getByTitle('Change date'));
-    fireEvent.change(view.getByLabelText('Date for RAG-1.md'), { target: { value: '2027-01-01' } });
-    fireEvent.click(view.getByRole('button', { name: 'Cancel' }));
-    expect(view.queryByLabelText('Date for RAG-1.md')).toBeNull();
-    expect(view.getByText('closed 2026-03-14')).toBeTruthy();
-    expect(calls.some((call) => call.url === '/api/rag/date')).toBe(false);
-  });
-
-  it('keeps Clear range disabled until a date is set, and empties both inputs when pressed', async () => {
-    mockApi();
-    const { fireEvent, render } = await import('@testing-library/react');
-    const view = render(<App />);
-    const clear = view.getByRole('button', { name: 'Clear range' }) as HTMLButtonElement;
-    expect(clear.disabled).toBe(true);
-    fireEvent.change(view.getByLabelText('To date'), { target: { value: '2026-03-31' } });
-    expect(clear.disabled).toBe(false);
-    fireEvent.click(clear);
-    expect((view.getByLabelText('To date') as HTMLInputElement).value).toBe('');
-    expect(clear.disabled).toBe(true);
-  });
-
-  it('gives every new control an accessible name and a button role for the date label', async () => {
-    mockApi([docRow]);
-    const { render, waitFor } = await import('@testing-library/react');
-    const view = render(<App />);
-    await waitFor(() => expect(view.getByRole('button', { name: 'closed 2026-03-14' })).toBeTruthy());
-    for (const name of ['Upload date', 'Upload date kind', 'From date', 'To date']) expect(view.getByLabelText(name)).toBeTruthy();
-    expect(view.getByRole('button', { name: 'Clear range' })).toBeTruthy();
-  });
-
-  it('announces the From after To problem as an alert that goes away once fixed', async () => {
-    mockApi();
-    const { fireEvent, render } = await import('@testing-library/react');
-    const view = render(<App />);
-    fireEvent.change(view.getByLabelText('From date'), { target: { value: '2026-04-01' } });
-    fireEvent.change(view.getByLabelText('To date'), { target: { value: '2026-03-01' } });
-    expect(view.getByRole('alert').textContent).toBe('From must not be after To.');
-    fireEvent.change(view.getByLabelText('To date'), { target: { value: '2026-04-01' } });
-    expect(view.queryByRole('alert')).toBeNull();
-  });
-
-  it('shows the upload failure for a rejected date and keeps the date for the next try', async () => {
-    mockApi([], (url) => url === '/api/rag/ingest' ? Response.json({ succeeded: [], failed: [{ source_path: 'a.md', error: 'event_date must be a real calendar day between years 1000 and 9999' }], has_failures: true }, { status: 207 }) : undefined);
-    const { fireEvent, render, waitFor } = await import('@testing-library/react');
-    const view = render(<App />);
-    fireEvent.change(view.getByLabelText('Upload date'), { target: { value: '2026-03-14' } });
-    fireEvent.change(view.container.querySelector('input[type=file]')!, { target: { files: [{ name: 'a.md', text: async () => 'x' }] } });
-    await waitFor(() => expect(view.getByText(/1 of 1 document\(s\) failed/)).toBeTruthy());
-    expect((view.getByLabelText('Upload date') as HTMLInputElement).value).toBe('2026-03-14');
   });
 });

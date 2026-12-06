@@ -1,8 +1,8 @@
 import Fastify from 'fastify';
 import staticPlugin from '@fastify/static';
 import pressure from '@fastify/under-pressure';
-import { parseDateRange, toErrorEnvelope, validationError, type PublicConfig } from '@rag/domain';
-import type { RagService } from './service.js';
+import { parseDateRange, parseEventDate, toErrorEnvelope, validationError, type PublicConfig } from '@rag/domain';
+import type { ChatAsk, RagService } from './service.js';
 
 const sourcePathSchema = { type: 'string', minLength: 1, maxLength: 4096 } as const;
 const tagSchema = { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }] } as const;
@@ -14,7 +14,7 @@ const ingestFileSchema = {
 } as const;
 
 const toolDefinitions = {
-  search_knowledge_base: { description: 'Search the knowledge base and return retrieved excerpts.', inputSchema: { type: 'object', additionalProperties: false, required: ['question'], properties: { question: { type: 'string', minLength: 1, maxLength: 20_000 }, top_k: { type: 'integer', minimum: 1, maximum: 20 }, date_from: nullableTextSchema(10), date_to: nullableTextSchema(10) } } },
+  search_knowledge_base: { description: 'Search the knowledge base and return retrieved excerpts.', inputSchema: { type: 'object', additionalProperties: false, required: ['question'], properties: { question: { type: 'string', minLength: 1, maxLength: 20_000 }, top_k: { type: 'integer', minimum: 1, maximum: 20 }, date_from: nullableTextSchema(10), date_to: nullableTextSchema(10), today: nullableTextSchema(10), infer_range: { type: 'boolean' } } } },
   ingest_document: { description: 'Ingest a Markdown or plain-text document.', inputSchema: ingestFileSchema },
   set_document_tag: { description: 'Set or remove a document tag.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path', 'tag'], properties: { source_path: sourcePathSchema, tag: tagSchema } } },
   set_document_date: { description: 'Set or clear the closure or occurrence date of a document.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path', 'event_date'], properties: { source_path: sourcePathSchema, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) } } },
@@ -26,13 +26,18 @@ type ToolName = keyof typeof toolDefinitions;
 function isRecord(value: unknown): value is Record<string, unknown> { return Boolean(value) && typeof value === 'object' && !Array.isArray(value); }
 function requireString(value: unknown, name: string): string { if (typeof value !== 'string' || !value.trim()) throw validationError(`${name} must be a non-empty string`); return value; }
 function rejectUnexpectedArguments(args: Record<string, unknown>, allowed: readonly string[]): void { for (const key of Object.keys(args)) if (!allowed.includes(key)) throw validationError(`Unexpected argument: ${key}`); }
+/** Checks the optional `today` and `infer_range` of a chat or search request. `infer_range` must be a real boolean. */
+function chatAsk(today: unknown, inferRange: unknown): ChatAsk {
+  if (inferRange !== undefined && typeof inferRange !== 'boolean') throw validationError('infer_range must be a boolean');
+  return { ...(today === undefined || today === null ? {} : { today: parseEventDate(today, 'today') }), ...(inferRange === undefined ? {} : { inferRange }) };
+}
 function parseMcpArguments(name: ToolName, args: unknown): Record<string, unknown> {
   if (!isRecord(args)) throw validationError('Tool arguments must be an object');
   switch (name) {
     case 'search_knowledge_base':
-      rejectUnexpectedArguments(args, ['question', 'top_k', 'date_from', 'date_to']); requireString(args.question, 'question');
+      rejectUnexpectedArguments(args, ['question', 'top_k', 'date_from', 'date_to', 'today', 'infer_range']); requireString(args.question, 'question');
       if (args.top_k !== undefined && (!Number.isInteger(args.top_k) || (args.top_k as number) < 1 || (args.top_k as number) > 20)) throw validationError('top_k must be an integer between 1 and 20');
-      parseDateRange(args.date_from, args.date_to);
+      parseDateRange(args.date_from, args.date_to); chatAsk(args.today, args.infer_range);
       return args;
     case 'ingest_document':
       rejectUnexpectedArguments(args, ['source_path', 'source_name', 'content', 'tag', 'event_date', 'date_kind']); requireString(args.source_path, 'source_path'); requireString(args.content, 'content');
@@ -90,12 +95,13 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
   app.post<{ Body: { source_path: string } }>('/api/rag/delete', { schema: { body: { type: 'object', additionalProperties: false, required: ['source_path'], properties: { source_path: sourcePathSchema } } } }, async (request) => service.delete(request.body.source_path));
   app.post<{ Body: { source_path: string; tag: string | null } }>('/api/rag/tag', { schema: { body: { type: 'object', additionalProperties: false, required: ['source_path', 'tag'], properties: { source_path: sourcePathSchema, tag: tagSchema } } } }, async (request) => service.tag(request.body.source_path, request.body.tag));
   app.post<{ Body: { source_path: string; event_date: string | null; date_kind?: string | null } }>('/api/rag/date', { schema: { body: { type: 'object', additionalProperties: false, required: ['source_path', 'event_date'], properties: { source_path: sourcePathSchema, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) } } } }, async (request) => service.setDate(request.body.source_path, request.body.event_date, request.body.date_kind));
-  app.post<{ Body: { question: string; top_k?: number; date_from?: string | null; date_to?: string | null } }>('/api/rag/chat', { schema: { body: { type: 'object', additionalProperties: false, required: ['question'], properties: { question: { type: 'string', minLength: 1, maxLength: 20_000 }, top_k: { type: 'integer', minimum: 1, maximum: 20 }, date_from: nullableTextSchema(10), date_to: nullableTextSchema(10) } } } }, async (request, reply) => {
+  app.post<{ Body: { question: string; top_k?: number; date_from?: string | null; date_to?: string | null; today?: string | null; infer_range?: unknown } }>('/api/rag/chat', { schema: { body: { type: 'object', additionalProperties: false, required: ['question'], properties: { question: { type: 'string', minLength: 1, maxLength: 20_000 }, top_k: { type: 'integer', minimum: 1, maximum: 20 }, date_from: nullableTextSchema(10), date_to: nullableTextSchema(10), today: nullableTextSchema(10), infer_range: {} } } } }, async (request, reply) => {
     // A bad range is a normal 400, so parse it before the stream is opened.
     const range = parseDateRange(request.body.date_from, request.body.date_to);
+    const ask = chatAsk(request.body.today, request.body.infer_range);
     reply.hijack(); reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     const abort = new AbortController(); reply.raw.on('close', () => abort.abort()); const heartbeat = setInterval(() => reply.raw.write(': heartbeat\n\n'), 15_000);
-    try { for await (const event of service.chatEvents(request.body.question, request.body.top_k, abort.signal, range)) { await writeSse(reply.raw, `event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`); if (event.event === 'error') break; } } catch (error) { if (!abort.signal.aborted && !reply.raw.destroyed) { request.log.error({ err: error }, 'Chat stream failed'); await writeSse(reply.raw, 'event: error\ndata: {"code":"INTERNAL_ERROR","message":"The chat request could not be completed. Please try again."}\n\n'); } } finally { clearInterval(heartbeat); reply.raw.end(); }
+    try { for await (const event of service.chatEvents(request.body.question, request.body.top_k, abort.signal, range, ask)) { await writeSse(reply.raw, `event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`); if (event.event === 'error') break; } } catch (error) { if (!abort.signal.aborted && !reply.raw.destroyed) { request.log.error({ err: error }, 'Chat stream failed'); await writeSse(reply.raw, 'event: error\ndata: {"code":"INTERNAL_ERROR","message":"The chat request could not be completed. Please try again."}\n\n'); } } finally { clearInterval(heartbeat); reply.raw.end(); }
   });
   app.post<{ Body: { jsonrpc: string; id?: string | number | null; method: string; params?: Record<string, unknown> } }>('/mcp', { schema: { body: { type: 'object', additionalProperties: false, required: ['jsonrpc', 'method'], properties: { jsonrpc: { const: '2.0' }, id: {}, method: { type: 'string', minLength: 1 }, params: { type: 'object' } } } } }, async (request, reply) => {
     const body = request.body;
@@ -116,7 +122,7 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
         const name = body.params?.name; if (typeof name !== 'string' || !Object.hasOwn(toolDefinitions, name)) throw validationError(`Unknown tool: ${typeof name === 'string' ? name : ''}`);
         const args = parseMcpArguments(name as ToolName, body.params?.arguments); let result: unknown;
         if (name === 'search_knowledge_base' || name === 'ingest_document') watch = watchDisconnect(reply.raw);
-        switch (name as ToolName) { case 'search_knowledge_base': result = await service.chat(args.question as string, args.top_k as number | undefined, watch?.signal, parseDateRange(args.date_from, args.date_to)); break; case 'ingest_document': result = await service.ingest(args as unknown as Parameters<RagService['ingest']>[0], watch?.signal); break; case 'set_document_date': result = await service.setDate(args.source_path as string, args.event_date as string | null, args.date_kind); break; case 'set_document_tag': result = await service.tag(args.source_path as string, args.tag as string | null); break; case 'delete_document': result = await service.delete(args.source_path as string); break; }
+        switch (name as ToolName) { case 'search_knowledge_base': result = await service.chat(args.question as string, args.top_k as number | undefined, watch?.signal, parseDateRange(args.date_from, args.date_to), chatAsk(args.today, args.infer_range)); break; case 'ingest_document': result = await service.ingest(args as unknown as Parameters<RagService['ingest']>[0], watch?.signal); break; case 'set_document_date': result = await service.setDate(args.source_path as string, args.event_date as string | null, args.date_kind); break; case 'set_document_tag': result = await service.tag(args.source_path as string, args.tag as string | null); break; case 'delete_document': result = await service.delete(args.source_path as string); break; }
         return { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify(result) }], isError: false } };
       } catch (error) { return { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }], isError: true } }; } finally { watch?.dispose(); }
     }

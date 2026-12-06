@@ -3,7 +3,7 @@ import {
   Send, Loader2, FileText, MessageSquare, Trash2, FilePlus2, BookOpen, Sparkles,
   Tag, Search, X, FolderOpen, AlertTriangle, CalendarDays,
 } from 'lucide-react';
-import { describeRange, formatDateLabel, type DateKind, type PublicConfig } from '@rag/domain';
+import { describeRange, formatDateLabel, type DateKind, type PublicConfig, type QuestionRange } from '@rag/domain';
 
 interface DocumentRow {
   file_id: string;
@@ -40,6 +40,37 @@ interface ChatMessage {
   sources?: ChatSource[];
   notice?: ChatNotice;
   range?: string;
+  /** The range the server read from the question, kept so older answers keep their note. */
+  questionRange?: QuestionRange;
+  /** On an answer: the question it replies to, so "Search all dates" can ask it again. */
+  question?: string;
+  /** On a question: it was sent with no date range at all. */
+  allDates?: boolean;
+}
+
+/** The browser's local calendar date as `YYYY-MM-DD`; "last month" means your month, not the server's. */
+function localToday(): string {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
+/** Shows which date range the server read from the question, or why none was applied. */
+function QuestionRangeNote({ range, busy, onSearchAll }: { range: QuestionRange; busy: boolean; onSearchAll: () => void }) {
+  if (range.status === 'applied') {
+    return (
+      <div className="question-range">
+        <span>Range from your question: {range.label}</span>
+        <button type="button" className="search-all" disabled={busy} onClick={onSearchAll}>Search all dates</button>
+      </div>
+    );
+  }
+  return (
+    <p className="question-range">
+      {range.status === 'ambiguous'
+        ? `I found more than one time phrase (${range.phrases.join(', ')}), so no date range was applied. Set From / To to narrow it.`
+        : `I couldn't use the date range "${range.phrase}", so none was applied. Set From / To to narrow it.`}
+    </p>
+  );
 }
 
 const API_BASE = '/api/rag';
@@ -392,21 +423,23 @@ export default function App() {
     }
   };
 
-  const handleChat = async () => {
-    const q = question.trim();
-    if (!q || chatLoading || rangeInvalid) return;
+  /** `again` re-asks an earlier question with no date range at all (the "Search all dates" button). */
+  const handleChat = async (again?: string) => {
+    const allDates = again !== undefined;
+    const q = (again ?? question).trim();
+    if (!q || chatLoading || (!allDates && rangeInvalid)) return;
     const range = { ...(rangeFrom ? { from: rangeFrom } : {}), ...(rangeTo ? { to: rangeTo } : {}) };
-    const hasRange = Boolean(rangeFrom || rangeTo);
+    const hasRange = !allDates && Boolean(rangeFrom || rangeTo);
     const assistantId = `assistant-${Date.now()}-${Math.random()}`;
-    setQuestion('');
-    setMessages((m) => [...m, { role: 'user', text: q, ...(hasRange ? { range: describeRange(range) } : {}) }, { id: assistantId, role: 'assistant', text: '' }]);
+    if (!allDates) setQuestion('');
+    setMessages((m) => [...m, { role: 'user', text: q, ...(allDates ? { allDates: true } : {}), ...(hasRange ? { range: describeRange(range) } : {}) }, { id: assistantId, role: 'assistant', text: '', question: q }]);
     setChatLoading(true);
     try {
-      const res = await fetch(`${API_BASE}/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question: q, ...(rangeFrom ? { date_from: rangeFrom } : {}), ...(rangeTo ? { date_to: rangeTo } : {}) }) });
+      const res = await fetch(`${API_BASE}/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question: q, today: localToday(), ...(allDates ? { infer_range: false } : { ...(rangeFrom ? { date_from: rangeFrom } : {}), ...(rangeTo ? { date_to: rangeTo } : {}) }) }) });
       if (!res.ok || !res.body) throw new Error(`Chat request failed (${res.status})`);
       const reader = res.body.getReader(); const decoder = new TextDecoder(); let buffer = ''; let completed = false;
       const update = (change: Partial<ChatMessage>) => setMessages((m) => m.map((x) => x.id === assistantId ? { ...x, ...change } : x));
-      while (true) { const { done, value } = await reader.read(); if (done) break; buffer += decoder.decode(value, { stream: true }); const events = buffer.split('\n\n'); buffer = events.pop() ?? ''; for (const event of events) { const kind = event.match(/^event: (.+)$/m)?.[1]; const raw = event.match(/^data: (.+)$/m)?.[1]; if (!kind || !raw) continue; const data = JSON.parse(raw); if (kind === 'sources') update({ sources: data.sources }); if (kind === 'token') setMessages((m) => m.map((x) => x.id === assistantId ? { ...x, text: x.text + data.text } : x)); if (kind === 'notice') update({ notice: data }); if (kind === 'done') completed = true; if (kind === 'error') { const error = Object.assign(new Error(data.message), { code: data.code }); throw error; } } }
+      while (true) { const { done, value } = await reader.read(); if (done) break; buffer += decoder.decode(value, { stream: true }); const events = buffer.split('\n\n'); buffer = events.pop() ?? ''; for (const event of events) { const kind = event.match(/^event: (.+)$/m)?.[1]; const raw = event.match(/^data: (.+)$/m)?.[1]; if (!kind || !raw) continue; const data = JSON.parse(raw); if (kind === 'sources') update({ sources: data.sources, ...(data.question_range ? { questionRange: data.question_range } : {}) }); if (kind === 'token') setMessages((m) => m.map((x) => x.id === assistantId ? { ...x, text: x.text + data.text } : x)); if (kind === 'notice') update({ notice: data }); if (kind === 'done') completed = true; if (kind === 'error') { const error = Object.assign(new Error(data.message), { code: data.code }); throw error; } } }
       if (!completed) throw new Error('Chat stream ended before completion.');
       setError(null);
     } catch (err) {
@@ -626,6 +659,8 @@ export default function App() {
                 >
                   {m.role === 'assistant' ? <AssistantAnswer text={m.text} jiraBaseUrl={jiraBaseUrl} /> : m.text}
                   {m.range && <div className="range-note">Range: {m.range}</div>}
+                  {m.allDates && <div className="range-note">Range: all dates</div>}
+                  {m.questionRange && <QuestionRangeNote range={m.questionRange} busy={chatLoading} onSearchAll={() => { if (m.question) void handleChat(m.question); }} />}
                   {m.notice && <ChatNoticeBanner notice={m.notice} />}
                   {m.sources && m.sources.length > 0 && (
                     <div className="mt-3 pt-3 border-t border-stone-300/50 space-y-1">

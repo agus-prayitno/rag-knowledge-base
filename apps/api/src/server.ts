@@ -54,6 +54,25 @@ export function providerLimitsFromEnv(env: NodeJS.ProcessEnv): { limits: Provide
   return { limits, warnings };
 }
 
+/** Reads `APP_TIMEZONE` (an IANA zone) once; unset means UTC, and an unknown zone warns and falls back to UTC. */
+export function timezoneFromEnv(env: NodeJS.ProcessEnv): { timeZone: string; warnings: string[] } {
+  const raw = env.APP_TIMEZONE?.trim();
+  if (!raw) return { timeZone: 'UTC', warnings: [] };
+  try {
+    new Intl.DateTimeFormat('en-CA', { timeZone: raw });
+    return { timeZone: raw, warnings: [] };
+  } catch {
+    return { timeZone: 'UTC', warnings: [`APP_TIMEZONE must be an IANA time zone such as Asia/Jakarta; using UTC.`] };
+  }
+}
+
+/** The calendar date in `timeZone` at `now`, as `YYYY-MM-DD`. */
+export function todayInZone(timeZone: string, now: Date = new Date()): string {
+  const parts = new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now);
+  const part = (type: string) => parts.find((item) => item.type === type)?.value ?? '';
+  return `${part('year')}-${part('month')}-${part('day')}`;
+}
+
 export function installGracefulShutdown(app: ClosableApp): () => void {
   let closing = false;
   const shutdown = async () => {
@@ -70,7 +89,9 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   const connectionString = connectionStringFromEnv(env);
   if (!connectionString) throw new Error('DATABASE_URL required (or database host, user, password).');
   if (!env.GEMINI_API_KEY && env.VITE_GEMINI_API_KEY) env.GEMINI_API_KEY = env.VITE_GEMINI_API_KEY;
-  const { limits, warnings } = providerLimitsFromEnv(env);
+  const { limits, warnings: limitWarnings } = providerLimitsFromEnv(env);
+  const { timeZone, warnings: zoneWarnings } = timezoneFromEnv(env);
+  const warnings = [...limitWarnings, ...zoneWarnings];
   const logger = createDeferredLogger();
   const embedder = new GeminiEmbedder({ timeoutMs: limits.embedTimeoutMs, concurrency: limits.embedConcurrency, logger });
   const pool = new Pool({ connectionString, ssl: env.DATABASE_SSL === 'false' ? false : { rejectUnauthorized: false } });
@@ -79,6 +100,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     firstTokenTimeoutMs: limits.firstTokenTimeoutMs,
     idleTimeoutMs: limits.idleTimeoutMs,
     logger,
+    today: () => todayInZone(timeZone),
   }), uiRoot, env) as unknown as ClosableApp;
   logger.bind(app.log);
   for (const warning of warnings) logger.warn({}, warning);

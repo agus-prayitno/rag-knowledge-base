@@ -3,10 +3,12 @@ import {
   FileIdentityResolver,
   chunkText,
   deriveTag,
+  describeEmptyQuestionRange,
   describeEmptyRange,
   normalizeTag,
   parseDateKind,
   parseEventDate,
+  parseQuestionRange,
   sha256Hex,
   unsupportedMediaTypeError,
   validationError,
@@ -18,6 +20,7 @@ import {
   type DocumentSummary,
   type IngestCommandRequest,
   type IngestFileResult,
+  type QuestionRange,
   type SetDateResult,
   type SetTagResult,
   type SseEvent,
@@ -53,6 +56,14 @@ export interface RagServiceOptions {
   firstTokenTimeoutMs?: number;
   idleTimeoutMs?: number;
   logger?: ProviderLogger;
+  /** Today as `YYYY-MM-DD`, used to read time phrases when the caller sends no `today`. Defaults to the UTC date. */
+  today?: () => string;
+}
+
+/** Per request inputs for reading a time phrase out of the question. */
+export interface ChatAsk {
+  today?: string;
+  inferRange?: boolean;
 }
 
 export interface GeminiEmbedderOptions {
@@ -240,8 +251,10 @@ export class RagService {
     this.firstTokenTimeoutMs = options.firstTokenTimeoutMs ?? 20000;
     this.idleTimeoutMs = options.idleTimeoutMs ?? 15000;
     this.logger = options.logger ?? noopLogger;
+    this.today = options.today ?? (() => new Date().toISOString().slice(0, 10));
   }
 
+  private readonly today: () => string;
   private readonly firstTokenTimeoutMs: number;
   private readonly idleTimeoutMs: number;
   private readonly logger: ProviderLogger;
@@ -318,10 +331,27 @@ export class RagService {
     return { file_id: identity.file_id, source_path: identity.source_path, event_date: dates.event_date, date_kind: dates.date_kind };
   }
 
-  async chat(question: string, topK = DEFAULT_TOP_K, signal?: AbortSignal, range?: DateRange): Promise<ChatGenerationResult> {
+  async chat(question: string, topK = DEFAULT_TOP_K, signal?: AbortSignal, range?: DateRange, ask?: ChatAsk): Promise<ChatGenerationResult> {
+    return (await this.retrieve(question, topK, signal, range, ask)).result;
+  }
+
+  /** Retrieves excerpts. `applied` is the range actually used: the explicit one, else one read from the question. */
+  private async retrieve(question: string, topK: number, signal: AbortSignal | undefined, range: DateRange | undefined, ask: ChatAsk | undefined): Promise<{ result: ChatGenerationResult; applied?: DateRange }> {
     if (!question.trim()) throw validationError('question must be non-empty string');
-    const [queryEmbedding] = await this.embedder.embed([question], { signal, priority: 'interactive' });
-    const hits = await (range ? this.repo.search(queryEmbedding, topK, range) : this.repo.search(queryEmbedding, topK));
+    // An explicit From / To always wins, and then the question is not read at all.
+    let applied = range;
+    let questionRange: QuestionRange | undefined;
+    let searchText = question;
+    if (!range && ask?.inferRange !== false) {
+      const parsed = parseQuestionRange(question, ask?.today ?? this.today());
+      questionRange = parsed.question_range;
+      if (questionRange?.status === 'applied') {
+        applied = { ...(questionRange.from ? { from: questionRange.from } : {}), ...(questionRange.to ? { to: questionRange.to } : {}) };
+        searchText = parsed.search_text;
+      }
+    }
+    const [queryEmbedding] = await this.embedder.embed([searchText], { signal, priority: 'interactive' });
+    const hits = await (applied ? this.repo.search(queryEmbedding, topK, applied) : this.repo.search(queryEmbedding, topK));
     const sources: ChatSource[] = hits.map((hit) => ({
       file_id: hit.file_id,
       source_path: hit.source_path,
@@ -331,18 +361,24 @@ export class RagService {
       event_date: hit.event_date ?? null,
       date_kind: hit.date_kind ?? null,
     }));
+    const empty = questionRange?.status === 'applied' ? describeEmptyQuestionRange(questionRange)
+      : applied ? describeEmptyRange(applied)
+      : 'No matching documents found in the knowledge base.';
     return {
-      answer: hits.length
-        ? hits.map((hit) => hit.text).join('\n\n').slice(0, 1800)
-        : range ? describeEmptyRange(range) : 'No matching documents found in the knowledge base.',
-      sources,
+      applied,
+      result: {
+        answer: hits.length ? hits.map((hit) => hit.text).join('\n\n').slice(0, 1800) : empty,
+        sources,
+        ...(questionRange ? { question_range: questionRange } : {}),
+      },
     };
   }
 
-  async *chatEvents(question: string, topK = DEFAULT_TOP_K, signal?: AbortSignal, range?: DateRange): AsyncGenerator<SseEvent> {
+  async *chatEvents(question: string, topK = DEFAULT_TOP_K, signal?: AbortSignal, range?: DateRange, ask?: ChatAsk): AsyncGenerator<SseEvent> {
     let fallback: ChatGenerationResult;
+    let applied: DateRange | undefined;
     try {
-      fallback = await this.chat(question, topK, signal, range);
+      ({ result: fallback, applied } = await this.retrieve(question, topK, signal, range, ask));
     } catch {
       if (signal?.aborted) return;
       yield {
@@ -355,10 +391,10 @@ export class RagService {
       return;
     }
     if (signal?.aborted) return;
-    yield { event: 'sources', data: { sources: fallback.sources } };
+    yield { event: 'sources', data: { sources: fallback.sources, ...(fallback.question_range ? { question_range: fallback.question_range } : {}) } };
 
-    // A range that matched nothing never reaches generation.
-    if (range && !fallback.sources.length) {
+    // A range that matched nothing (explicit, or read from the question) never reaches generation.
+    if (applied && !fallback.sources.length) {
       yield { event: 'token', data: { text: fallback.answer } };
       yield { event: 'done', data: { finish_reason: 'stop' } };
       return;
@@ -385,7 +421,8 @@ export class RagService {
     let emitted = false;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
-      const prompt = `Answer only from excerpts:\n${fallback.sources.map((source, index) => `[${index + 1}] ${excerptPrefix(source)}${source.snippet}`).join('\n')}\nQuestion: ${question}`;
+      const rangeLine = fallback.question_range?.status === 'applied' ? `Time range: ${fallback.question_range.label}.\n` : '';
+      const prompt = `Answer only from excerpts:\n${fallback.sources.map((source, index) => `[${index + 1}] ${excerptPrefix(source)}${source.snippet}`).join('\n')}\n${rangeLine}Question: ${question}`;
       const model = process.env.GEMINI_GENERATION_MODEL ?? 'gemini-3.5-flash-lite';
       arm('first_token', this.firstTokenTimeoutMs);
       const response = await fetch(

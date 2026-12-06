@@ -66,6 +66,9 @@ main>section:nth-child(2) form { display:flex; gap:.5rem; } main>section:nth-chi
 .field-note { margin:.35rem 0 0; font-size:.6875rem; color:#78716c; }
 .field-error { color:#b91c1c; }
 .range-note { margin-top:.35rem; font-size:.6875rem; opacity:.8; }
+.question-range { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; margin:.5rem 0 0; font-size:.75rem; color:#57534e; }
+.search-all { padding:.2rem .55rem; border-radius:.5rem; background:#fff; border:1px solid #d6d3d1; color:#047857; font-size:.75rem; font-weight:500; }
+.search-all:disabled { opacity:.5; cursor:not-allowed; }
 li .date-row { margin-top:.35rem; }
 li .date-row button[type="submit"] { padding:.3rem .6rem; }
 .date-pill { margin-top:.25rem; color:#78716c !important; }

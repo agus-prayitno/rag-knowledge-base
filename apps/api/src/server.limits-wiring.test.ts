@@ -51,3 +51,28 @@ describe('startServer provider limits', () => {
     expect(messages).not.toContain('GEMINI_API_KEY');
   });
 });
+
+describe('startServer APP_TIMEZONE', () => {
+  const todayFor = async (env: Record<string, string>, instant: string) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      vi.setSystemTime(new Date(instant));
+      await startServer({ ...base, ...env });
+      return (state.serviceArgs?.[3] as { today: () => string }).today();
+    } finally { vi.useRealTimers(); }
+  };
+
+  it('gives the service a clock that reads the date in that zone (AC-11)', async () => {
+    expect(await todayFor({ APP_TIMEZONE: 'Asia/Jakarta' }, '2026-11-30T20:00:00Z')).toBe('2026-12-01');
+    expect(await todayFor({ APP_TIMEZONE: 'Asia/Tokyo' }, '2026-11-30T14:59:59Z')).toBe('2026-11-30');
+    expect(await todayFor({ APP_TIMEZONE: 'Asia/Tokyo' }, '2026-11-30T15:00:00Z')).toBe('2026-12-01');
+  });
+
+  it('uses the UTC date when unset, and warns once then uses UTC for an unknown zone (AC-11)', async () => {
+    expect(await todayFor({}, '2026-11-30T20:00:00Z')).toBe('2026-11-30');
+    expect(state.warn).toEqual([]);
+    expect(await todayFor({ APP_TIMEZONE: 'Mars/Base' }, '2026-11-30T20:00:00Z')).toBe('2026-11-30');
+    expect(state.warn).toHaveLength(1);
+    expect(state.warn[0][1]).toContain('APP_TIMEZONE');
+  });
+});

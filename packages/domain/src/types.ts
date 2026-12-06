@@ -1,3 +1,4 @@
+import type { QuestionRange } from './question-range.js';
 export type DateKind = 'closed' | 'occurred';
 export interface IngestCommandRequest { content: string; source_path: string; source_name?: string; tag?: string | null; event_date?: string | null; date_kind?: string | null }
 export interface IngestFileResult { file_id:string; source_path:string; source_name:string; chunk_count:number; updated_at:string; tag:string|null; event_date:string|null; date_kind:DateKind|null }
@@ -8,7 +9,7 @@ export interface SetTagResult { file_id:string|null; source_path:string; tag:str
 export interface ChatSource { file_id:string; source_path:string; chunk_index:number; similarity:number; snippet:string; event_date:string|null; date_kind:DateKind|null }
 export type RagErrorCode='VALIDATION_ERROR'|'NOT_FOUND'|'DIMENSION_MISMATCH'|'EMBEDDING_PROVIDER_ERROR'|'GENERATION_PROVIDER_ERROR'|'REPOSITORY_ERROR'|'UNSUPPORTED_MEDIA_TYPE'|'INTERNAL_ERROR';
 export interface ChatNotice { code:RagErrorCode; message:string; reason?:string }
-export interface ChatGenerationResult { answer:string; sources:ChatSource[]; notice?:ChatNotice }
+export interface ChatGenerationResult { answer:string; sources:ChatSource[]; notice?:ChatNotice; question_range?:QuestionRange }
 export interface BatchSummary<T> { succeeded:T[]; failed:{source_path:string;error:string}[]; has_failures:boolean }
 export interface SseEvent { event:'sources'|'token'|'notice'|'error'|'done'; data: Record<string, unknown> }
 export interface PublicConfig { jiraBaseUrl: string | null }
