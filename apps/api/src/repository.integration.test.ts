@@ -27,8 +27,12 @@ suite('PostgreSQL pgvector repository', () => {
     const url = new URL(adminUrl!);
     url.pathname = `/${database}`;
     pool = new Pool({ connectionString: url.toString() });
-    const sql = await readFile(fileURLToPath(new URL('../../../migrations/001_rag.sql', import.meta.url)), 'utf8');
-    await pool.query(sql);
+    // Run every migration twice: the runner has no history ledger, so each file must be safe to rerun.
+    for (let run = 0; run < 2; run++) {
+      for (const file of ['001_rag.sql', '002_document_dates.sql']) {
+        await pool.query(await readFile(fileURLToPath(new URL(`../../../migrations/${file}`, import.meta.url)), 'utf8'));
+      }
+    }
     repo = new PgRepository(pool, 1536);
   });
 
@@ -58,6 +62,34 @@ suite('PostgreSQL pgvector repository', () => {
     ])).rejects.toMatchObject({ code: 'REPOSITORY_ERROR' });
     expect((await repo.search(unitVector(), 5)).map((hit) => hit.text)).toEqual(['stable content']);
     expect((await repo.documents())[0]).toMatchObject({ chunk_count: 1, source_path: 'test/a.md' });
+  });
+
+  it('stores dates, keeps them on re ingest, and filters search by an exact range', async () => {
+    const day = (n: number) => `2026-03-${String(n).padStart(2, '0')}`;
+    const doc = (id: string, dim: number, chunks = 1) => Array.from({ length: chunks }, (_unused, index) => point({ point_id: `${id}-${index}`, file_id: id, chunk_index: index, source_path: `dated/${id}.md`, text: `${id} chunk ${index}`, embedding: unitVector(dim + index) }));
+    expect(await repo.replace(doc('d-in-1', 10, 12), { date: 'set', value: day(10), kind: 'closed' })).toEqual({ event_date: day(10), date_kind: 'closed' });
+    await repo.replace(doc('d-in-2', 30, 12), { date: 'set', value: day(31), kind: 'occurred' });
+    await repo.replace(doc('d-before', 50), { date: 'set', value: '2026-02-28', kind: null });
+    await repo.replace(doc('d-after', 60), { date: 'set', value: '2026-04-01', kind: null });
+    await repo.replace(doc('d-undated', 70));
+    // Re ingest without a date keeps it.
+    expect(await repo.replace(doc('d-in-1', 10, 12))).toEqual({ event_date: day(10), date_kind: 'closed' });
+    const hits = await repo.search(unitVector(10), 20, { from: day(1), to: day(31) });
+    expect(new Set(hits.map((hit) => hit.file_id))).toEqual(new Set(['d-in-1', 'd-in-2']));
+    expect(hits).toHaveLength(20);
+    expect(hits[0]).toMatchObject({ file_id: 'd-in-1', event_date: day(10), date_kind: 'closed' });
+    const openEnded = await repo.search(unitVector(10), 5, { from: day(31) });
+    expect(openEnded).toHaveLength(5);
+    expect(openEnded.every((hit) => ['d-in-2', 'd-after'].includes(hit.file_id))).toBe(true);
+    expect((await repo.search(unitVector(10), 50, { to: '2026-02-28' })).map((hit) => hit.file_id)).toEqual(['d-before']);
+    // No range ignores dates entirely and still carries them.
+    expect((await repo.search(unitVector(10), 1))[0]).toMatchObject({ event_date: day(10) });
+    expect(await repo.setDate('d-in-1', { date: 'set', value: day(11), kind: 'keep' })).toEqual({ event_date: day(11), date_kind: 'closed' });
+    expect(await repo.setDate('d-in-1', { date: 'clear' })).toEqual({ event_date: null, date_kind: null });
+    expect(await repo.setDate('d-in-1', { date: 'set', value: day(12), kind: 'keep' })).toEqual({ event_date: day(12), date_kind: null });
+    await expect(repo.setDate('nope', { date: 'keep' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    const listed = (await repo.documents()).find((document) => document.file_id === 'd-in-2');
+    expect(listed).toMatchObject({ event_date: day(31), date_kind: 'occurred' });
   });
 
   it('rejects vectors with a dimension different from the index', async () => {

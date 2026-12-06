@@ -3,23 +3,46 @@ import {
   FileIdentityResolver,
   chunkText,
   deriveTag,
+  describeEmptyRange,
   normalizeTag,
+  parseDateKind,
+  parseEventDate,
   sha256Hex,
   unsupportedMediaTypeError,
   validationError,
   type BatchSummary,
   type ChatGenerationResult,
   type ChatSource,
+  type DateRange,
   type DeleteFileResult,
   type DocumentSummary,
   type IngestCommandRequest,
   type IngestFileResult,
+  type SetDateResult,
   type SetTagResult,
   type SseEvent,
 } from '@rag/domain';
 import { PrioritySemaphore, type Priority } from './concurrency.js';
 import { ProviderError, noopLogger, sleep, type ProviderLogger } from './provider.js';
-import type { Point, Repository } from './repository.js';
+import type { DateUpdate, Point, Repository } from './repository.js';
+
+/**
+ * Turns the optional `event_date` / `date_kind` of a request into a write instruction.
+ * Omitted date keeps the stored one, null clears it, a string sets it (kind kept unless given).
+ */
+export function dateUpdateFrom(request: { event_date?: unknown; date_kind?: unknown }): DateUpdate {
+  if (request.date_kind !== undefined && typeof request.event_date !== 'string') {
+    throw validationError('date_kind requires an event_date');
+  }
+  if (request.event_date === undefined) return { date: 'keep' };
+  if (request.event_date === null) return { date: 'clear' };
+  const value = parseEventDate(request.event_date, 'event_date');
+  return { date: 'set', value, kind: request.date_kind === undefined ? 'keep' : parseDateKind(request.date_kind) };
+}
+
+function excerptPrefix(source: ChatSource): string {
+  return source.event_date ? `(${source.date_kind ?? 'dated'} ${source.event_date}) ` : '';
+}
 
 export interface EmbedOptions {
   signal?: AbortSignal;
@@ -229,6 +252,8 @@ export class RagService {
       throw unsupportedMediaTypeError('Only markdown and text files are supported');
     }
 
+    // Validate the date before any embedding call or database work.
+    const dateUpdate = dateUpdateFrom(request);
     const identity = await new FileIdentityResolver().resolve(request.source_path, request.source_name);
     const tag = request.tag === undefined
       ? deriveTag(identity.source_path)
@@ -250,8 +275,8 @@ export class RagService {
       content_size: Buffer.byteLength(request.content),
     })));
 
-    await this.repo.replace(points);
-    return { ...identity, chunk_count: chunks.length, updated_at: new Date().toISOString(), tag };
+    const dates = (await this.repo.replace(points, dateUpdate)) ?? { event_date: null, date_kind: null };
+    return { ...identity, chunk_count: chunks.length, updated_at: new Date().toISOString(), tag, event_date: dates.event_date, date_kind: dates.date_kind };
   }
 
   async batch(files: IngestCommandRequest[], signal?: AbortSignal): Promise<BatchSummary<IngestFileResult>> {
@@ -283,29 +308,41 @@ export class RagService {
     return { file_id: identity.file_id, source_path: identity.source_path, tag: normalizedTag };
   }
 
-  async chat(question: string, topK = DEFAULT_TOP_K, signal?: AbortSignal): Promise<ChatGenerationResult> {
+  async setDate(path: string, eventDate: string | null | undefined, dateKind?: unknown): Promise<SetDateResult> {
+    if (eventDate === undefined) throw validationError('event_date must be a string or null');
+    // The row editor clears with `{ event_date: null, date_kind: null }`; a real kind with no date would label nothing.
+    if (eventDate === null && dateKind !== undefined && dateKind !== null) throw validationError('date_kind requires an event_date');
+    const update = eventDate === null ? dateUpdateFrom({ event_date: null }) : dateUpdateFrom({ event_date: eventDate, date_kind: dateKind });
+    const identity = await new FileIdentityResolver().resolve(path);
+    const dates = await this.repo.setDate(identity.file_id, update);
+    return { file_id: identity.file_id, source_path: identity.source_path, event_date: dates.event_date, date_kind: dates.date_kind };
+  }
+
+  async chat(question: string, topK = DEFAULT_TOP_K, signal?: AbortSignal, range?: DateRange): Promise<ChatGenerationResult> {
     if (!question.trim()) throw validationError('question must be non-empty string');
     const [queryEmbedding] = await this.embedder.embed([question], { signal, priority: 'interactive' });
-    const hits = await this.repo.search(queryEmbedding, topK);
+    const hits = await (range ? this.repo.search(queryEmbedding, topK, range) : this.repo.search(queryEmbedding, topK));
     const sources: ChatSource[] = hits.map((hit) => ({
       file_id: hit.file_id,
       source_path: hit.source_path,
       chunk_index: hit.chunk_index,
       similarity: Number(hit.similarity),
       snippet: hit.text.slice(0, 240),
+      event_date: hit.event_date ?? null,
+      date_kind: hit.date_kind ?? null,
     }));
     return {
       answer: hits.length
         ? hits.map((hit) => hit.text).join('\n\n').slice(0, 1800)
-        : 'No matching documents found in the knowledge base.',
+        : range ? describeEmptyRange(range) : 'No matching documents found in the knowledge base.',
       sources,
     };
   }
 
-  async *chatEvents(question: string, topK = DEFAULT_TOP_K, signal?: AbortSignal): AsyncGenerator<SseEvent> {
+  async *chatEvents(question: string, topK = DEFAULT_TOP_K, signal?: AbortSignal, range?: DateRange): AsyncGenerator<SseEvent> {
     let fallback: ChatGenerationResult;
     try {
-      fallback = await this.chat(question, topK, signal);
+      fallback = await this.chat(question, topK, signal, range);
     } catch {
       if (signal?.aborted) return;
       yield {
@@ -319,6 +356,13 @@ export class RagService {
     }
     if (signal?.aborted) return;
     yield { event: 'sources', data: { sources: fallback.sources } };
+
+    // A range that matched nothing never reaches generation.
+    if (range && !fallback.sources.length) {
+      yield { event: 'token', data: { text: fallback.answer } };
+      yield { event: 'done', data: { finish_reason: 'stop' } };
+      return;
+    }
 
     if (!this.geminiKey) {
       yield { event: 'token', data: { text: fallback.answer } };
@@ -341,7 +385,7 @@ export class RagService {
     let emitted = false;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
-      const prompt = `Answer only from excerpts:\n${fallback.sources.map((source, index) => `[${index + 1}] ${source.snippet}`).join('\n')}\nQuestion: ${question}`;
+      const prompt = `Answer only from excerpts:\n${fallback.sources.map((source, index) => `[${index + 1}] ${excerptPrefix(source)}${source.snippet}`).join('\n')}\nQuestion: ${question}`;
       const model = process.env.GEMINI_GENERATION_MODEL ?? 'gemini-3.5-flash-lite';
       arm('first_token', this.firstTokenTimeoutMs);
       const response = await fetch(

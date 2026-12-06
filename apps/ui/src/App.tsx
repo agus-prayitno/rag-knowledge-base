@@ -1,9 +1,9 @@
 import { useState, useRef, useEffect, type ReactNode } from 'react';
 import {
   Send, Loader2, FileText, MessageSquare, Trash2, FilePlus2, BookOpen, Sparkles,
-  Tag, Search, X, FolderOpen, AlertTriangle,
+  Tag, Search, X, FolderOpen, AlertTriangle, CalendarDays,
 } from 'lucide-react';
-import type { PublicConfig } from '@rag/domain';
+import { describeRange, formatDateLabel, type DateKind, type PublicConfig } from '@rag/domain';
 
 interface DocumentRow {
   file_id: string;
@@ -12,6 +12,8 @@ interface DocumentRow {
   chunk_count: number;
   updated_at: string;
   tag: string | null;
+  event_date: string | null;
+  date_kind: DateKind | null;
 }
 
 interface ChatSource {
@@ -19,7 +21,11 @@ interface ChatSource {
   chunk_index: number;
   similarity: number;
   snippet: string;
+  event_date?: string | null;
+  date_kind?: DateKind | null;
 }
+
+type KindChoice = '' | DateKind;
 
 interface ChatNotice {
   code: string;
@@ -33,6 +39,7 @@ interface ChatMessage {
   text: string;
   sources?: ChatSource[];
   notice?: ChatNotice;
+  range?: string;
 }
 
 const API_BASE = '/api/rag';
@@ -127,6 +134,53 @@ function TagEditor({
   );
 }
 
+/** Pill showing a document's date label; click it to open the date editor. */
+function DatePill({ doc, onEdit }: { doc: DocumentRow; onEdit: () => void }) {
+  return (
+    <button
+      onClick={onEdit}
+      className="date-pill inline-flex items-center gap-1 mt-1 px-2 py-0.5 rounded-full text-[11px] bg-stone-100 text-stone-500 hover:bg-stone-200"
+      title={doc.event_date ? 'Change date' : 'Set a date'}
+    >
+      <CalendarDays size={10} />
+      {doc.event_date ? formatDateLabel(doc.event_date, doc.date_kind) : 'no date'}
+    </button>
+  );
+}
+
+/** Inline editor to set, change or clear a document's date. Always sends both fields. */
+function DateEditor({
+  doc, saving, onSave, onCancel,
+}: {
+  doc: DocumentRow;
+  saving: boolean;
+  onSave: (eventDate: string | null, dateKind: DateKind | null) => void;
+  onCancel: () => void;
+}) {
+  const [date, setDate] = useState(doc.event_date ?? '');
+  const [kind, setKind] = useState<KindChoice>(doc.date_kind ?? '');
+  return (
+    <form
+      className="date-row"
+      onSubmit={(e) => {
+        e.preventDefault();
+        onSave(date || null, date ? kind || null : null);
+      }}
+    >
+      <input type="date" aria-label={`Date for ${doc.source_name}`} value={date} onChange={(e) => setDate(e.target.value)} onKeyDown={(e) => e.key === 'Escape' && onCancel()} />
+      <select aria-label={`Date kind for ${doc.source_name}`} value={date ? kind : ''} disabled={!date} onChange={(e) => setKind(e.target.value as KindChoice)}>
+        <option value="">No kind</option>
+        <option value="closed">Closed</option>
+        <option value="occurred">Occurred</option>
+      </select>
+      <button type="submit" disabled={saving} className="text-[11px] px-1.5 py-0.5 rounded bg-emerald-700 text-white hover:bg-emerald-800 disabled:opacity-40">
+        {saving ? '...' : 'Save'}
+      </button>
+      <button type="button" onClick={onCancel} className="text-[11px] px-1.5 py-0.5 rounded text-stone-500 hover:bg-stone-100">Cancel</button>
+    </form>
+  );
+}
+
 const JIRA_TICKET_PATTERN = /\b([A-Z][A-Z0-9]+)-(\d+)\b/g;
 
 /** Render an assistant answer, turning bare Jira ticket IDs into clickable links. */
@@ -203,6 +257,13 @@ export default function App() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [savingTag, setSavingTag] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [editingDateId, setEditingDateId] = useState<string | null>(null);
+  const [savingDate, setSavingDate] = useState(false);
+  const [uploadDate, setUploadDate] = useState('');
+  const [uploadKind, setUploadKind] = useState<KindChoice>('');
+  const [rangeFrom, setRangeFrom] = useState('');
+  const [rangeTo, setRangeTo] = useState('');
+  const rangeInvalid = Boolean(rangeFrom && rangeTo && rangeFrom > rangeTo);
   const chatEndRef = useRef<HTMLDivElement>(null);
 
   const refreshDocuments = async () => {
@@ -261,7 +322,11 @@ export default function App() {
       const requests = [];
       for (const file of Array.from(files)) {
         const content = await file.text();
-        requests.push({ content, source_path: file.name, source_name: file.name });
+        // An empty date sends neither field, so re uploads keep their stored dates.
+        requests.push({
+          content, source_path: file.name, source_name: file.name,
+          ...(uploadDate ? { event_date: uploadDate, date_kind: uploadKind || null } : {}),
+        });
       }
       const summary = await callApi<{
         succeeded: { source_path: string; chunk_count: number }[];
@@ -311,15 +376,33 @@ export default function App() {
     }
   };
 
+  const handleSaveDate = async (doc: DocumentRow, eventDate: string | null, dateKind: DateKind | null) => {
+    setSavingDate(true);
+    try {
+      await callApi('date', {
+        method: 'POST',
+        body: JSON.stringify({ source_path: doc.source_path, event_date: eventDate, date_kind: dateKind }),
+      });
+      setEditingDateId(null);
+      await refreshDocuments();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to set date');
+    } finally {
+      setSavingDate(false);
+    }
+  };
+
   const handleChat = async () => {
     const q = question.trim();
-    if (!q || chatLoading) return;
+    if (!q || chatLoading || rangeInvalid) return;
+    const range = { ...(rangeFrom ? { from: rangeFrom } : {}), ...(rangeTo ? { to: rangeTo } : {}) };
+    const hasRange = Boolean(rangeFrom || rangeTo);
     const assistantId = `assistant-${Date.now()}-${Math.random()}`;
     setQuestion('');
-    setMessages((m) => [...m, { role: 'user', text: q }, { id: assistantId, role: 'assistant', text: '' }]);
+    setMessages((m) => [...m, { role: 'user', text: q, ...(hasRange ? { range: describeRange(range) } : {}) }, { id: assistantId, role: 'assistant', text: '' }]);
     setChatLoading(true);
     try {
-      const res = await fetch(`${API_BASE}/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question: q }) });
+      const res = await fetch(`${API_BASE}/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question: q, ...(rangeFrom ? { date_from: rangeFrom } : {}), ...(rangeTo ? { date_to: rangeTo } : {}) }) });
       if (!res.ok || !res.body) throw new Error(`Chat request failed (${res.status})`);
       const reader = res.body.getReader(); const decoder = new TextDecoder(); let buffer = ''; let completed = false;
       const update = (change: Partial<ChatMessage>) => setMessages((m) => m.map((x) => x.id === assistantId ? { ...x, ...change } : x));
@@ -403,6 +486,15 @@ export default function App() {
                   />
                 </label>
               )}
+              <div className="date-row">
+                <input type="date" aria-label="Upload date" value={uploadDate} onChange={(e) => setUploadDate(e.target.value)} />
+                <select aria-label="Upload date kind" value={uploadDate ? uploadKind : ''} disabled={!uploadDate} onChange={(e) => setUploadKind(e.target.value as KindChoice)}>
+                  <option value="">No kind</option>
+                  <option value="closed">Closed</option>
+                  <option value="occurred">Occurred</option>
+                </select>
+              </div>
+              <p className="field-note">Optional date for every file in this upload: when a ticket closed or an incident occurred.</p>
               <div className="relative">
                 <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-stone-400" />
                 <input
@@ -482,6 +574,11 @@ export default function App() {
                     ) : (
                       <TagPill doc={doc} onEdit={() => setEditingId(doc.file_id)} />
                     )}
+                    {editingDateId === doc.file_id ? (
+                      <DateEditor doc={doc} saving={savingDate} onSave={(date, kind) => handleSaveDate(doc, date, kind)} onCancel={() => setEditingDateId(null)} />
+                    ) : (
+                      <DatePill doc={doc} onEdit={() => setEditingDateId(doc.file_id)} />
+                    )}
                   </div>
                   <button
                     onClick={() => handleDelete(doc)}
@@ -528,12 +625,13 @@ export default function App() {
                   }`}
                 >
                   {m.role === 'assistant' ? <AssistantAnswer text={m.text} jiraBaseUrl={jiraBaseUrl} /> : m.text}
+                  {m.range && <div className="range-note">Range: {m.range}</div>}
                   {m.notice && <ChatNoticeBanner notice={m.notice} />}
                   {m.sources && m.sources.length > 0 && (
                     <div className="mt-3 pt-3 border-t border-stone-300/50 space-y-1">
                       {m.sources.map((s, j) => (
                         <p key={j} className="text-[11px] text-stone-500 truncate">
-                          source chunk #{s.chunk_index} · {(s.similarity * 100).toFixed(0)}% match
+                          source chunk #{s.chunk_index} · {(s.similarity * 100).toFixed(0)}% match{s.event_date ? ` · ${formatDateLabel(s.event_date, s.date_kind)}` : ''}
                         </p>
                       ))}
                     </div>
@@ -552,6 +650,14 @@ export default function App() {
           </div>
 
           <div className="px-5 py-4 border-t border-stone-100">
+            <div className="date-row range-row">
+              <input type="date" aria-label="From date" value={rangeFrom} onChange={(e) => setRangeFrom(e.target.value)} />
+              <input type="date" aria-label="To date" value={rangeTo} onChange={(e) => setRangeTo(e.target.value)} />
+              <button type="button" className="clear-range" disabled={!rangeFrom && !rangeTo} onClick={() => { setRangeFrom(''); setRangeTo(''); }}>
+                Clear range
+              </button>
+            </div>
+            {rangeInvalid && <p role="alert" className="field-note field-error">From must not be after To.</p>}
             <form
               className="flex gap-2"
               onSubmit={(e) => {
@@ -567,7 +673,7 @@ export default function App() {
               />
               <button
                 type="submit"
-                disabled={!question.trim() || chatLoading}
+                disabled={!question.trim() || chatLoading || rangeInvalid}
                 className="rounded-lg bg-emerald-700 text-white px-4 py-2.5 text-sm font-medium hover:bg-emerald-800 disabled:opacity-40 disabled:cursor-not-allowed transition-colors flex items-center gap-2"
               >
                 <Send size={15} />

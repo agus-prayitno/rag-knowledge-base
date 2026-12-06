@@ -1,9 +1,11 @@
-export interface IngestCommandRequest { content: string; source_path: string; source_name?: string; tag?: string | null }
-export interface IngestFileResult { file_id:string; source_path:string; source_name:string; chunk_count:number; updated_at:string; tag:string|null }
+export type DateKind = 'closed' | 'occurred';
+export interface IngestCommandRequest { content: string; source_path: string; source_name?: string; tag?: string | null; event_date?: string | null; date_kind?: string | null }
+export interface IngestFileResult { file_id:string; source_path:string; source_name:string; chunk_count:number; updated_at:string; tag:string|null; event_date:string|null; date_kind:DateKind|null }
 export type DocumentSummary = IngestFileResult;
 export interface DeleteFileResult { file_id:string; source_path:string; deleted_chunks:number }
+export interface SetDateResult { file_id:string; source_path:string; event_date:string|null; date_kind:DateKind|null }
 export interface SetTagResult { file_id:string|null; source_path:string; tag:string|null }
-export interface ChatSource { file_id:string; source_path:string; chunk_index:number; similarity:number; snippet:string }
+export interface ChatSource { file_id:string; source_path:string; chunk_index:number; similarity:number; snippet:string; event_date:string|null; date_kind:DateKind|null }
 export type RagErrorCode='VALIDATION_ERROR'|'NOT_FOUND'|'DIMENSION_MISMATCH'|'EMBEDDING_PROVIDER_ERROR'|'GENERATION_PROVIDER_ERROR'|'REPOSITORY_ERROR'|'UNSUPPORTED_MEDIA_TYPE'|'INTERNAL_ERROR';
 export interface ChatNotice { code:RagErrorCode; message:string; reason?:string }
 export interface ChatGenerationResult { answer:string; sources:ChatSource[]; notice?:ChatNotice }

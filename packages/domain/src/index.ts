@@ -2,3 +2,4 @@ export * from './types.js';
 export * from './chunker.js';
 export * from './identity.js';
 export * from './errors.js';
+export * from './dates.js';
