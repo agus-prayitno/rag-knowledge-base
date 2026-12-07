@@ -1,19 +1,27 @@
 import {
+  DEFAULT_SESSION_SUMMARY_BYTES,
   DEFAULT_TOP_K,
+  MAX_REWRITE_CHARS,
+  MAX_SUMMARY_CHARS,
+  SESSION_KEEP_TURNS,
   FileIdentityResolver,
   chunkText,
   deriveTag,
+  isFollowUp,
   describeEmptyQuestionRange,
   describeEmptyRange,
   normalizeTag,
   parseDateKind,
   parseEventDate,
   parseQuestionRange,
+  sessionBytes,
   sha256Hex,
   unsupportedMediaTypeError,
   validationError,
   type BatchSummary,
   type ChatGenerationResult,
+  type ChatNotice,
+  type ChatSession,
   type ChatSource,
   type DateRange,
   type DeleteFileResult,
@@ -55,6 +63,10 @@ export interface EmbedOptions {
 export interface RagServiceOptions {
   firstTokenTimeoutMs?: number;
   idleTimeoutMs?: number;
+  /** Deadline for each follow up rewrite or summary call (not retried). */
+  auxTimeoutMs?: number;
+  /** A follow up whose session is over this many bytes is summarized first. */
+  sessionSummaryBytes?: number;
   logger?: ProviderLogger;
   /** Today as `YYYY-MM-DD`, used to read time phrases when the caller sends no `today`. Defaults to the UTC date. */
   today?: () => string;
@@ -84,7 +96,7 @@ interface GeminiEmbeddingResponse {
 }
 
 interface GeminiGenerationResponse {
-  candidates?: Array<{ content?: { parts?: Array<{ text?: unknown }> } }>;
+  candidates?: Array<{ finishReason?: unknown; content?: { parts?: Array<{ text?: unknown }> } }>;
 }
 
 type AttemptResult =
@@ -241,6 +253,29 @@ export class FakeEmbedder implements Embedder {
   }
 }
 
+type AuxCause = 'timeout' | 'provider' | 'invalid_output';
+
+class AuxCallError extends Error {
+  constructor(readonly cause: AuxCause) { super(`Follow up helper call failed (${cause})`); }
+}
+
+const REWRITE_PROMPT = 'Rewrite the follow up as one standalone search question for a document knowledge base, using the conversation only to resolve references (those, it, that ticket, the second one). Keep any time phrase exactly as written, and carry an earlier time phrase forward only when the follow up still refers to the same set. Do not answer. If the follow up already stands alone or changes topic, return it unchanged. Return only the question.';
+const SUMMARY_PROMPT = 'Summarize this conversation as memory for later follow ups. Keep the topics asked about, document names and source paths, ticket IDs, time ranges, and conclusions. At most 1500 characters, plain text.';
+const REWRITE_ANSWER_CHARS = 600;
+const QUOTE_CHARS = '"\'`\u201C\u201D\u2018\u2019';
+
+const turnLines = (session: ChatSession, answerChars?: number): string => session.turns
+  .map((turn) => `User: ${turn.question}\nAssistant: ${answerChars === undefined ? turn.answer : turn.answer.slice(0, answerChars)}${turn.source_paths.length ? `\nSources: ${turn.source_paths.join(', ')}` : ''}`)
+  .join('\n');
+
+/** Trims, collapses whitespace and strips one pair of wrapping quotes. Null when nothing usable is left. */
+function cleanRewrite(text: string): string | null {
+  let value = text.replace(/\s+/g, ' ').trim();
+  if (value.length >= 2 && QUOTE_CHARS.includes(value[0]) && QUOTE_CHARS.includes(value[value.length - 1])) value = value.slice(1, -1).trim();
+  if (!value || [...value].every((character) => QUOTE_CHARS.includes(character)) || value.length > MAX_REWRITE_CHARS) return null;
+  return value;
+}
+
 export class RagService {
   constructor(
     private readonly repo: Repository,
@@ -250,6 +285,8 @@ export class RagService {
   ) {
     this.firstTokenTimeoutMs = options.firstTokenTimeoutMs ?? 20000;
     this.idleTimeoutMs = options.idleTimeoutMs ?? 15000;
+    this.auxTimeoutMs = options.auxTimeoutMs ?? 8000;
+    this.sessionSummaryBytes = options.sessionSummaryBytes ?? DEFAULT_SESSION_SUMMARY_BYTES;
     this.logger = options.logger ?? noopLogger;
     this.today = options.today ?? (() => new Date().toISOString().slice(0, 10));
   }
@@ -257,6 +294,8 @@ export class RagService {
   private readonly today: () => string;
   private readonly firstTokenTimeoutMs: number;
   private readonly idleTimeoutMs: number;
+  private readonly auxTimeoutMs: number;
+  private readonly sessionSummaryBytes: number;
   private readonly logger: ProviderLogger;
 
   async ingest(request: IngestCommandRequest, signal?: AbortSignal): Promise<IngestFileResult> {
@@ -374,11 +413,112 @@ export class RagService {
     };
   }
 
-  async *chatEvents(question: string, topK = DEFAULT_TOP_K, signal?: AbortSignal, range?: DateRange, ask?: ChatAsk): AsyncGenerator<SseEvent> {
+  /**
+   * One non streamed generation call for the follow up helpers. No retry; stops after `auxTimeoutMs`.
+   * Rethrows the abort reason when the client went away, and throws `AuxCallError` for every other failure.
+   */
+  private async auxGenerate(op: 'rewrite' | 'summarize', prompt: string, maxOutputTokens: number, signal: AbortSignal | undefined, session: ChatSession): Promise<string> {
+    const key = this.geminiKey;
+    if (!key) throw new AuxCallError('provider');
+    const timer = new AbortController();
+    const timeout = setTimeout(() => timer.abort(), this.auxTimeoutMs);
+    const startedAt = performance.now();
+    let cause: AuxCause = 'provider';
+    try {
+      const model = process.env.GEMINI_GENERATION_MODEL ?? 'gemini-3.5-flash-lite';
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`,
+        {
+          method: 'POST',
+          signal: signal ? AbortSignal.any([signal, timer.signal]) : timer.signal,
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ contents: [{ parts: [{ text: prompt }] }], generationConfig: { temperature: 0, maxOutputTokens } }),
+        },
+      );
+      if (!response.ok) { void response.body?.cancel().catch(() => undefined); throw new AuxCallError('provider'); }
+      const candidate = ((await response.json()) as GeminiGenerationResponse).candidates?.[0];
+      const text = (candidate?.content?.parts ?? []).map((part) => typeof part.text === 'string' ? part.text : '').join('');
+      const reason = candidate?.finishReason;
+      const accepted = reason === undefined || reason === 'STOP' || (op === 'summarize' && reason === 'MAX_TOKENS');
+      if (!candidate || !text.trim() || !accepted) throw new AuxCallError('invalid_output');
+      return text;
+    } catch (error) {
+      if (signal?.aborted) throw signal.reason ?? error;
+      if (error instanceof AuxCallError) cause = error.cause;
+      else if (timer.signal.aborted) cause = 'timeout';
+      else if (error instanceof SyntaxError) cause = 'invalid_output';
+      this.logger.warn({
+        op, cause, outcome: 'failed', elapsed_ms: Math.round(performance.now() - startedAt),
+        session_bytes: sessionBytes(session), turns: session.turns.length,
+      }, 'Follow up helper call failed');
+      throw new AuxCallError(cause);
+    } finally {
+      clearTimeout(timeout);
+    }
+  }
+
+  /** Summarizes the existing summary plus the oldest turns. Returns the new summary text. */
+  private async summarize(session: ChatSession, signal: AbortSignal | undefined): Promise<string> {
+    const folded: ChatSession = { summary: session.summary, turns: session.turns.slice(0, -SESSION_KEEP_TURNS) };
+    const prompt = `${SUMMARY_PROMPT}\n\n${folded.summary?.trim() ? `Existing summary:\n${folded.summary}\n\n` : ''}Conversation:\n${turnLines(folded)}`;
+    const text = (await this.auxGenerate('summarize', prompt, 800, signal, session)).trim().slice(0, MAX_SUMMARY_CHARS);
+    if (!text) throw new AuxCallError('invalid_output');
+    return text;
+  }
+
+  /** Rewrites a follow up into one standalone question. */
+  private async rewrite(question: string, session: ChatSession, signal: AbortSignal | undefined): Promise<string> {
+    const prompt = `${REWRITE_PROMPT}\n\n${session.summary?.trim() ? `Summary:\n${session.summary}\n\n` : ''}Conversation:\n${turnLines(session, REWRITE_ANSWER_CHARS)}\n\nFollow up: ${question}`;
+    const cleaned = cleanRewrite(await this.auxGenerate('rewrite', prompt, 256, signal, session));
+    if (!cleaned) {
+      this.logger.warn({ op: 'rewrite', cause: 'invalid_output', outcome: 'failed', elapsed_ms: 0, session_bytes: sessionBytes(session), turns: session.turns.length }, 'Follow up helper call failed');
+      throw new AuxCallError('invalid_output');
+    }
+    return cleaned;
+  }
+
+  async *chatEvents(question: string, topK = DEFAULT_TOP_K, signal?: AbortSignal, range?: DateRange, ask?: ChatAsk, session?: ChatSession): AsyncGenerator<SseEvent> {
+    // Follow up memory: summarize when large, rewrite into one standalone question, then report both.
+    let searchQuestion = question;
+    let working: ChatSession | undefined;
+    if (isFollowUp(session)) {
+      working = session;
+      const notices: ChatNotice[] = [];
+      let summary: string | undefined;
+      let folded: number | undefined;
+      if (!this.geminiKey) {
+        notices.push({ code: 'FOLLOW_UP_NOT_REWRITTEN', message: 'Follow up memory needs a generation key; searched with your question as typed.' });
+      } else {
+        try {
+          if (sessionBytes(session) > this.sessionSummaryBytes && session.turns.length > SESSION_KEEP_TURNS) {
+            try {
+              summary = await this.summarize(session, signal);
+              folded = session.turns.length - SESSION_KEEP_TURNS;
+              working = { summary, turns: session.turns.slice(-SESSION_KEEP_TURNS) };
+            } catch (error) {
+              if (!(error instanceof AuxCallError)) throw error;
+              notices.push({ code: 'SESSION_NOT_SUMMARIZED', message: "Couldn't summarize earlier messages; using them as they are." });
+            }
+          }
+          try {
+            searchQuestion = await this.rewrite(question, working, signal);
+          } catch (error) {
+            if (!(error instanceof AuxCallError)) throw error;
+            notices.push({ code: 'FOLLOW_UP_NOT_REWRITTEN', message: "Couldn't rewrite your follow up; searched with it as typed." });
+          }
+        } catch {
+          return; // the client went away during a helper call
+        }
+      }
+      if (signal?.aborted) return;
+      for (const notice of notices) yield { event: 'notice', data: { ...notice } };
+      yield { event: 'session', data: { search_question: searchQuestion, ...(summary === undefined ? {} : { summary, folded_turns: folded }) } };
+    }
+
     let fallback: ChatGenerationResult;
     let applied: DateRange | undefined;
     try {
-      ({ result: fallback, applied } = await this.retrieve(question, topK, signal, range, ask));
+      ({ result: fallback, applied } = await this.retrieve(searchQuestion, topK, signal, range, ask));
     } catch {
       if (signal?.aborted) return;
       yield {
@@ -422,7 +562,10 @@ export class RagService {
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
       const rangeLine = fallback.question_range?.status === 'applied' ? `Time range: ${fallback.question_range.label}.\n` : '';
-      const prompt = `Answer only from excerpts:\n${fallback.sources.map((source, index) => `[${index + 1}] ${excerptPrefix(source)}${source.snippet}`).join('\n')}\n${rangeLine}Question: ${question}`;
+      const excerpts = `Answer only from excerpts:\n${fallback.sources.map((source, index) => `[${index + 1}] ${excerptPrefix(source)}${source.snippet}`).join('\n')}\n`;
+      const conversation = working ? `Conversation so far (context only, not a source of facts):\n${working.summary?.trim() ? `Summary: ${working.summary}\n` : ''}${turnLines(working)}\n` : '';
+      const asked = searchQuestion.trim() !== question.trim() ? `\nAsked as: ${question}` : '';
+      const prompt = `${excerpts}${conversation}${rangeLine}Question: ${searchQuestion}${asked}`;
       const model = process.env.GEMINI_GENERATION_MODEL ?? 'gemini-3.5-flash-lite';
       arm('first_token', this.firstTokenTimeoutMs);
       const response = await fetch(

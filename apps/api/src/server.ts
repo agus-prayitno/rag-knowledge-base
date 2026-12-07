@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url';
+import { DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, DEFAULT_SESSION_SUMMARY_BYTES } from '@rag/domain';
 import { Pool } from 'pg';
 import { buildApp } from './app.js';
 import { PgRepository } from './repository.js';
@@ -28,6 +29,7 @@ export interface ProviderLimits {
   embedConcurrency: number;
   firstTokenTimeoutMs: number;
   idleTimeoutMs: number;
+  auxTimeoutMs: number;
 }
 
 const providerLimitSettings = [
@@ -35,6 +37,7 @@ const providerLimitSettings = [
   { key: 'embedConcurrency', variable: 'GEMINI_EMBED_CONCURRENCY', fallback: 4, min: 1, max: 32 },
   { key: 'firstTokenTimeoutMs', variable: 'GEMINI_GENERATION_FIRST_TOKEN_TIMEOUT_MS', fallback: 20000, min: 1000, max: 300000 },
   { key: 'idleTimeoutMs', variable: 'GEMINI_GENERATION_IDLE_TIMEOUT_MS', fallback: 15000, min: 1000, max: 300000 },
+  { key: 'auxTimeoutMs', variable: 'GEMINI_AUX_TIMEOUT_MS', fallback: 8000, min: 1000, max: 300000 },
 ] as const;
 
 /** Reads the provider limits once; an unusable value falls back to its default with a warning. */
@@ -52,6 +55,36 @@ export function providerLimitsFromEnv(env: NodeJS.ProcessEnv): { limits: Provide
     }
   }
   return { limits, warnings };
+}
+
+export interface ChatSessionSettings { summaryBytes: number; maxBytes: number; maxTurns: number }
+
+const sessionSettings = [
+  { key: 'summaryBytes', variable: 'CHAT_SESSION_SUMMARY_BYTES', fallback: DEFAULT_SESSION_SUMMARY_BYTES, min: 2048, max: 262144 },
+  { key: 'maxBytes', variable: 'CHAT_SESSION_MAX_BYTES', fallback: DEFAULT_SESSION_MAX_BYTES, min: 4096, max: 1048576 },
+  { key: 'maxTurns', variable: 'CHAT_SESSION_MAX_TURNS', fallback: DEFAULT_SESSION_MAX_TURNS, min: 3, max: 100 },
+] as const;
+
+/** Reads the chat session limits once. A bad value uses its default; a max below the summary threshold resets both byte settings. */
+export function chatSessionFromEnv(env: NodeJS.ProcessEnv): { settings: ChatSessionSettings; warnings: string[] } {
+  const settings = {} as ChatSessionSettings;
+  const warnings: string[] = [];
+  for (const { key, variable, fallback, min, max } of sessionSettings) {
+    const raw = env[variable]?.trim();
+    const value = raw && /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+    if (raw === undefined || raw === '') settings[key] = fallback;
+    else if (value >= min && value <= max) settings[key] = value;
+    else {
+      settings[key] = fallback;
+      warnings.push(`${variable} must be a whole number from ${min} to ${max}; using the default ${fallback}.`);
+    }
+  }
+  if (settings.maxBytes < settings.summaryBytes) {
+    settings.summaryBytes = DEFAULT_SESSION_SUMMARY_BYTES;
+    settings.maxBytes = DEFAULT_SESSION_MAX_BYTES;
+    warnings.push(`CHAT_SESSION_MAX_BYTES must not be below CHAT_SESSION_SUMMARY_BYTES; using the defaults ${DEFAULT_SESSION_MAX_BYTES} and ${DEFAULT_SESSION_SUMMARY_BYTES}.`);
+  }
+  return { settings, warnings };
 }
 
 /** Reads `APP_TIMEZONE` (an IANA zone) once; unset means UTC, and an unknown zone warns and falls back to UTC. */
@@ -91,7 +124,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   if (!env.GEMINI_API_KEY && env.VITE_GEMINI_API_KEY) env.GEMINI_API_KEY = env.VITE_GEMINI_API_KEY;
   const { limits, warnings: limitWarnings } = providerLimitsFromEnv(env);
   const { timeZone, warnings: zoneWarnings } = timezoneFromEnv(env);
-  const warnings = [...limitWarnings, ...zoneWarnings];
+  const { settings: session, warnings: sessionWarnings } = chatSessionFromEnv(env);
+  const warnings = [...limitWarnings, ...zoneWarnings, ...sessionWarnings];
   const logger = createDeferredLogger();
   const embedder = new GeminiEmbedder({ timeoutMs: limits.embedTimeoutMs, concurrency: limits.embedConcurrency, logger });
   const pool = new Pool({ connectionString, ssl: env.DATABASE_SSL === 'false' ? false : { rejectUnauthorized: false } });
@@ -99,9 +133,11 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   const app = buildApp(new RagService(new PgRepository(pool, embedder.dimensions), embedder, process.env.GEMINI_API_KEY, {
     firstTokenTimeoutMs: limits.firstTokenTimeoutMs,
     idleTimeoutMs: limits.idleTimeoutMs,
+    auxTimeoutMs: limits.auxTimeoutMs,
+    sessionSummaryBytes: session.summaryBytes,
     logger,
     today: () => todayInZone(timeZone),
-  }), uiRoot, env) as unknown as ClosableApp;
+  }), uiRoot, env, { maxBytes: session.maxBytes, maxTurns: session.maxTurns }) as unknown as ClosableApp;
   logger.bind(app.log);
   for (const warning of warnings) logger.warn({}, warning);
   app.addHook('onClose', async () => pool.end());

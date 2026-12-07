@@ -57,7 +57,7 @@ describe('chat time range', () => {
     const chats = calls.filter((call) => call.url === '/api/rag/chat');
     expect(chats.map((call) => call.body)).toEqual([
       { question: 'first', today, date_from: '2026-03-01', date_to: '2026-03-31' },
-      { question: 'second', today, date_from: '2026-03-01', date_to: '2026-03-31' },
+      { question: 'second', today, date_from: '2026-03-01', date_to: '2026-03-31', session: { summary: null, turns: [expect.objectContaining({ question: 'first' })] } },
     ]);
     expect(view.getAllByText('Range: 2026-03-01 to 2026-03-31')).toHaveLength(2);
     expect(view.getAllByText(/source chunk #0 · 90% match · closed 2026-03-14/).length).toBeGreaterThan(0);
@@ -66,7 +66,7 @@ describe('chat time range', () => {
 
     fireEvent.click(view.getByRole('button', { name: 'Clear range' }));
     await ask('third');
-    expect(calls.filter((call) => call.url === '/api/rag/chat').at(-1)!.body).toEqual({ question: 'third', today });
+    expect(calls.filter((call) => call.url === '/api/rag/chat').at(-1)!.body).toEqual({ question: 'third', today, session: expect.anything() });
     expect(view.getAllByText(/^Range:/)).toHaveLength(2);
   });
 

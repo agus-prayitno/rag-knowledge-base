@@ -37,10 +37,10 @@ describe('request validation and probes', () => {
   it('exposes only a valid public Jira base URL', async () => {
     const service = new RagService(new MemoryRepository(), new FakeEmbedder());
     const configured = buildApp(service, undefined, { JIRA_BASE_URL: 'https://jira.example.test/browse/' });
-    expect((await configured.inject({ method: 'GET', url: '/api/rag/config' })).json()).toEqual({ jiraBaseUrl: 'https://jira.example.test/browse' });
+    expect((await configured.inject({ method: 'GET', url: '/api/rag/config' })).json()).toEqual({ jiraBaseUrl: 'https://jira.example.test/browse', chatSession: { maxBytes: 65536, maxTurns: 20 } });
     await configured.close();
     const invalid = buildApp(service, undefined, { JIRA_BASE_URL: 'http://jira.example.test/browse' });
-    expect((await invalid.inject({ method: 'GET', url: '/api/rag/config' })).json()).toEqual({ jiraBaseUrl: null });
+    expect((await invalid.inject({ method: 'GET', url: '/api/rag/config' })).json()).toEqual({ jiraBaseUrl: null, chatSession: { maxBytes: 65536, maxTurns: 20 } });
     await invalid.close();
   });
 });

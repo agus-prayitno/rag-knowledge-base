@@ -1,7 +1,10 @@
 import Fastify from 'fastify';
 import staticPlugin from '@fastify/static';
 import pressure from '@fastify/under-pressure';
-import { parseDateRange, parseEventDate, toErrorEnvelope, validationError, type PublicConfig } from '@rag/domain';
+import {
+  DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, MAX_SUMMARY_CHARS, MAX_TURN_ANSWER_CHARS, MAX_TURN_QUESTION_CHARS, MAX_TURN_SOURCE_PATHS,
+  parseDateRange, parseEventDate, sessionBytes, toErrorEnvelope, validationError, type ChatSession, type PublicConfig,
+} from '@rag/domain';
 import type { ChatAsk, RagService } from './service.js';
 
 const sourcePathSchema = { type: 'string', minLength: 1, maxLength: 4096 } as const;
@@ -81,7 +84,21 @@ export function jiraBaseUrlFromEnv(env: NodeJS.ProcessEnv): string | null {
   }
 }
 
-export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.ProcessEnv = process.env) {
+/** The hard caps on the session a chat request may carry. The browser reads the same values from `/api/rag/config`. */
+export interface ChatSessionLimits { maxBytes: number; maxTurns: number }
+
+const sessionSchema = (limits: ChatSessionLimits) => ({
+  type: 'object', additionalProperties: false, required: ['turns'],
+  properties: {
+    summary: nullableTextSchema(MAX_SUMMARY_CHARS),
+    turns: { type: 'array', maxItems: limits.maxTurns, items: {
+      type: 'object', additionalProperties: false, required: ['question', 'answer', 'source_paths'],
+      properties: { question: { type: 'string', minLength: 1, maxLength: MAX_TURN_QUESTION_CHARS }, answer: { type: 'string', maxLength: MAX_TURN_ANSWER_CHARS }, source_paths: { type: 'array', maxItems: MAX_TURN_SOURCE_PATHS, items: sourcePathSchema } },
+    } },
+  },
+}) as const;
+
+export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.ProcessEnv = process.env, sessionLimits: ChatSessionLimits = { maxBytes: DEFAULT_SESSION_MAX_BYTES, maxTurns: DEFAULT_SESSION_MAX_TURNS }) {
   const app = Fastify({ logger: true, bodyLimit: 5_100_000 });
   if (staticRoot) { app.register(staticPlugin, { root: staticRoot, wildcard: false }); app.get<{ Params: { '*': string } }>('/assets/*', async (request, reply) => reply.sendFile(`assets/${request.params['*']}`)); }
   app.register(pressure, { healthCheck: async () => { await service.documents(); return true; }, healthCheckInterval: 5_000, exposeStatusRoute: '/ready' });
@@ -89,19 +106,22 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
   // Liveness intentionally does not depend on PostgreSQL or Gemini.
   app.get('/health', { config: { pressureHandler: () => null } }, async () => ({ status: 'ok' }));
   app.get('/api/rag/health', async () => ({ status: 'ok', embeddingConfigured: Boolean(process.env.GEMINI_API_KEY) }));
-  app.get('/api/rag/config', async (): Promise<PublicConfig> => ({ jiraBaseUrl: jiraBaseUrlFromEnv(env) }));
+  app.get('/api/rag/config', async (): Promise<PublicConfig> => ({ jiraBaseUrl: jiraBaseUrlFromEnv(env), chatSession: { maxBytes: sessionLimits.maxBytes, maxTurns: sessionLimits.maxTurns } }));
   app.get('/api/rag/documents', async () => ({ documents: await service.documents() }));
   app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest', { schema: { body: { type: 'object', additionalProperties: false, required: ['files'], properties: { files: { type: 'array', minItems: 1, items: ingestFileSchema } } } } }, async (request, reply) => { const watch = watchDisconnect(reply.raw); try { const result = await service.batch(request.body.files as Parameters<RagService['batch']>[0], watch.signal); reply.code(result.has_failures ? 207 : 200); return result; } finally { watch.dispose(); } });
   app.post<{ Body: { source_path: string } }>('/api/rag/delete', { schema: { body: { type: 'object', additionalProperties: false, required: ['source_path'], properties: { source_path: sourcePathSchema } } } }, async (request) => service.delete(request.body.source_path));
   app.post<{ Body: { source_path: string; tag: string | null } }>('/api/rag/tag', { schema: { body: { type: 'object', additionalProperties: false, required: ['source_path', 'tag'], properties: { source_path: sourcePathSchema, tag: tagSchema } } } }, async (request) => service.tag(request.body.source_path, request.body.tag));
   app.post<{ Body: { source_path: string; event_date: string | null; date_kind?: string | null } }>('/api/rag/date', { schema: { body: { type: 'object', additionalProperties: false, required: ['source_path', 'event_date'], properties: { source_path: sourcePathSchema, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) } } } }, async (request) => service.setDate(request.body.source_path, request.body.event_date, request.body.date_kind));
-  app.post<{ Body: { question: string; top_k?: number; date_from?: string | null; date_to?: string | null; today?: string | null; infer_range?: unknown } }>('/api/rag/chat', { schema: { body: { type: 'object', additionalProperties: false, required: ['question'], properties: { question: { type: 'string', minLength: 1, maxLength: 20_000 }, top_k: { type: 'integer', minimum: 1, maximum: 20 }, date_from: nullableTextSchema(10), date_to: nullableTextSchema(10), today: nullableTextSchema(10), infer_range: {} } } } }, async (request, reply) => {
+  app.post<{ Body: { question: string; top_k?: number; date_from?: string | null; date_to?: string | null; today?: string | null; infer_range?: unknown; session?: { summary?: string | null; turns: ChatSession['turns'] } } }>('/api/rag/chat', { schema: { body: { type: 'object', additionalProperties: false, required: ['question'], properties: { question: { type: 'string', minLength: 1, maxLength: 20_000 }, top_k: { type: 'integer', minimum: 1, maximum: 20 }, date_from: nullableTextSchema(10), date_to: nullableTextSchema(10), today: nullableTextSchema(10), infer_range: {}, session: sessionSchema(sessionLimits) } } } }, async (request, reply) => {
     // A bad range is a normal 400, so parse it before the stream is opened.
     const range = parseDateRange(request.body.date_from, request.body.date_to);
     const ask = chatAsk(request.body.today, request.body.infer_range);
+    const session: ChatSession | undefined = request.body.session ? { summary: request.body.session.summary ?? null, turns: request.body.session.turns } : undefined;
+    // Checked before the stream opens, so it is a normal 400.
+    if (session && sessionBytes(session) > sessionLimits.maxBytes) throw validationError(`session must be at most ${sessionLimits.maxBytes} bytes`);
     reply.hijack(); reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     const abort = new AbortController(); reply.raw.on('close', () => abort.abort()); const heartbeat = setInterval(() => reply.raw.write(': heartbeat\n\n'), 15_000);
-    try { for await (const event of service.chatEvents(request.body.question, request.body.top_k, abort.signal, range, ask)) { await writeSse(reply.raw, `event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`); if (event.event === 'error') break; } } catch (error) { if (!abort.signal.aborted && !reply.raw.destroyed) { request.log.error({ err: error }, 'Chat stream failed'); await writeSse(reply.raw, 'event: error\ndata: {"code":"INTERNAL_ERROR","message":"The chat request could not be completed. Please try again."}\n\n'); } } finally { clearInterval(heartbeat); reply.raw.end(); }
+    try { for await (const event of service.chatEvents(request.body.question, request.body.top_k, abort.signal, range, ask, session)) { await writeSse(reply.raw, `event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`); if (event.event === 'error') break; } } catch (error) { if (!abort.signal.aborted && !reply.raw.destroyed) { request.log.error({ err: error }, 'Chat stream failed'); await writeSse(reply.raw, 'event: error\ndata: {"code":"INTERNAL_ERROR","message":"The chat request could not be completed. Please try again."}\n\n'); } } finally { clearInterval(heartbeat); reply.raw.end(); }
   });
   app.post<{ Body: { jsonrpc: string; id?: string | number | null; method: string; params?: Record<string, unknown> } }>('/mcp', { schema: { body: { type: 'object', additionalProperties: false, required: ['jsonrpc', 'method'], properties: { jsonrpc: { const: '2.0' }, id: {}, method: { type: 'string', minLength: 1 }, params: { type: 'object' } } } } }, async (request, reply) => {
     const body = request.body;

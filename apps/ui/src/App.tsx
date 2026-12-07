@@ -1,9 +1,13 @@
-import { useState, useRef, useEffect, type ReactNode } from 'react';
+import { Fragment, useState, useRef, useEffect, type ReactNode } from 'react';
 import {
   Send, Loader2, FileText, MessageSquare, Trash2, FilePlus2, BookOpen, Sparkles,
-  Tag, Search, X, FolderOpen, AlertTriangle, CalendarDays,
+  Tag, Search, X, FolderOpen, AlertTriangle, CalendarDays, RotateCcw,
 } from 'lucide-react';
-import { describeRange, formatDateLabel, type DateKind, type PublicConfig, type QuestionRange } from '@rag/domain';
+import {
+  DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, MAX_TURN_ANSWER_CHARS, MAX_TURN_QUESTION_CHARS, MAX_TURN_SOURCE_PATHS,
+  describeRange, fitSession, formatDateLabel, isFollowUp,
+  type ChatSession, type DateKind, type PublicConfig, type QuestionRange,
+} from '@rag/domain';
 
 interface DocumentRow {
   file_id: string;
@@ -18,6 +22,7 @@ interface DocumentRow {
 
 interface ChatSource {
   file_id: string;
+  source_path?: string;
   chunk_index: number;
   similarity: number;
   snippet: string;
@@ -38,7 +43,12 @@ interface ChatMessage {
   role: 'user' | 'assistant';
   text: string;
   sources?: ChatSource[];
-  notice?: ChatNotice;
+  /** Every notice for this answer, in the order it arrived. */
+  notices: ChatNotice[];
+  /** On an answer: the text the server actually searched with. */
+  searchQuestion?: string;
+  /** On a question: quiet dividers shown above it (summarized, dropped). */
+  notes?: string[];
   range?: string;
   /** The range the server read from the question, kept so older answers keep their note. */
   questionRange?: QuestionRange;
@@ -84,7 +94,13 @@ const ERROR_TITLES: Record<string, string> = {
   REPOSITORY_ERROR: 'Database error',
   UNSUPPORTED_MEDIA_TYPE: 'Unsupported file type',
   INTERNAL_ERROR: 'Something went wrong',
+  FOLLOW_UP_NOT_REWRITTEN: 'Follow up not rewritten',
+  SESSION_NOT_SUMMARIZED: 'Earlier messages not summarized',
 };
+
+const EMPTY_SESSION: ChatSession = { summary: null, turns: [] };
+const SUMMARIZED_NOTE = 'Earlier messages summarized to keep this conversation small.';
+const DROPPED_NOTE = 'Oldest messages dropped from memory to stay under the size limit.';
 
 async function callApi<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}/${path}`, { ...init, headers: { 'Content-Type': 'application/json', ...init?.headers } });
@@ -295,7 +311,13 @@ export default function App() {
   const [rangeFrom, setRangeFrom] = useState('');
   const [rangeTo, setRangeTo] = useState('');
   const rangeInvalid = Boolean(rangeFrom && rangeTo && rangeFrom > rangeTo);
+  const [session, setSession] = useState<ChatSession>(EMPTY_SESSION);
+  const [sessionCaps, setSessionCaps] = useState({ maxBytes: DEFAULT_SESSION_MAX_BYTES, maxTurns: DEFAULT_SESSION_MAX_TURNS });
   const chatEndRef = useRef<HTMLDivElement>(null);
+  const questionRef = useRef<HTMLInputElement>(null);
+  // Reset bumps the epoch; a stream applies changes only while its own epoch is still current.
+  const epochRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const refreshDocuments = async () => {
     try {
@@ -313,7 +335,10 @@ export default function App() {
       .then(setHealth)
       .catch(() => setHealth(null));
     callApi<PublicConfig>('config')
-      .then((config) => setJiraBaseUrl(config.jiraBaseUrl ?? null))
+      .then((config) => {
+        setJiraBaseUrl(config.jiraBaseUrl ?? null);
+        if (config.chatSession) setSessionCaps({ maxBytes: config.chatSession.maxBytes, maxTurns: config.chatSession.maxTurns });
+      })
       .catch(() => setJiraBaseUrl(null));
   }, []);
 
@@ -423,38 +448,92 @@ export default function App() {
     }
   };
 
-  /** `again` re-asks an earlier question with no date range at all (the "Search all dates" button). */
+  /** Starts a clean conversation: stops any stream, forgets messages and memory, and puts focus in the question box. */
+  const handleReset = () => {
+    epochRef.current += 1;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setMessages([]);
+    setSession(EMPTY_SESSION);
+    setQuestion('');
+    setChatLoading(false);
+    setError(null);
+    questionRef.current?.focus();
+  };
+
+  /** `again` re-asks an earlier search question with no date range at all (the "Search all dates" button). */
   const handleChat = async (again?: string) => {
     const allDates = again !== undefined;
     const q = (again ?? question).trim();
     if (!q || chatLoading || (!allDates && rangeInvalid)) return;
     const range = { ...(rangeFrom ? { from: rangeFrom } : {}), ...(rangeTo ? { to: rangeTo } : {}) };
     const hasRange = !allDates && Boolean(rangeFrom || rangeTo);
-    const assistantId = `assistant-${Date.now()}-${Math.random()}`;
+    const stamp = `${Date.now()}-${Math.random()}`;
+    const assistantId = `assistant-${stamp}`;
+    const userId = `user-${stamp}`;
+    // Keep memory inside the caps before sending; the fitted copy replaces the stored one, so a drop happens once.
+    const fitted = fitSession(session, sessionCaps.maxBytes, sessionCaps.maxTurns);
+    const sent = fitted.session;
+    if (fitted.dropped > 0 || fitted.droppedSummary) setSession(sent);
+    const notes = fitted.dropped > 0 || fitted.droppedSummary ? [DROPPED_NOTE] : undefined;
+    const epoch = epochRef.current;
+    const live = () => epochRef.current === epoch;
+    const controller = new AbortController();
+    abortRef.current = controller;
     if (!allDates) setQuestion('');
-    setMessages((m) => [...m, { role: 'user', text: q, ...(allDates ? { allDates: true } : {}), ...(hasRange ? { range: describeRange(range) } : {}) }, { id: assistantId, role: 'assistant', text: '', question: q }]);
+    setMessages((m) => [...m, { id: userId, role: 'user', text: q, notices: [], ...(notes ? { notes } : {}), ...(allDates ? { allDates: true } : {}), ...(hasRange ? { range: describeRange(range) } : {}) }, { id: assistantId, role: 'assistant', text: '', notices: [], question: q }]);
     setChatLoading(true);
+    const update = (change: Partial<ChatMessage>) => { if (live()) setMessages((m) => m.map((x) => x.id === assistantId ? { ...x, ...change } : x)); };
+    const addNotice = (notice: ChatNotice) => { if (live()) setMessages((m) => m.map((x) => x.id === assistantId ? { ...x, notices: [...x.notices, notice] } : x)); };
+    let answer = ''; let searchQuestion = q; let sourcePaths: string[] = [];
     try {
-      const res = await fetch(`${API_BASE}/chat`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ question: q, today: localToday(), ...(allDates ? { infer_range: false } : { ...(rangeFrom ? { date_from: rangeFrom } : {}), ...(rangeTo ? { date_to: rangeTo } : {}) }) }) });
+      const body = { question: q, today: localToday(), ...(isFollowUp(sent) ? { session: sent } : {}), ...(allDates ? { infer_range: false } : { ...(rangeFrom ? { date_from: rangeFrom } : {}), ...(rangeTo ? { date_to: rangeTo } : {}) }) };
+      const res = await fetch(`${API_BASE}/chat`, { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (!res.ok || !res.body) throw new Error(`Chat request failed (${res.status})`);
       const reader = res.body.getReader(); const decoder = new TextDecoder(); let buffer = ''; let completed = false;
-      const update = (change: Partial<ChatMessage>) => setMessages((m) => m.map((x) => x.id === assistantId ? { ...x, ...change } : x));
-      while (true) { const { done, value } = await reader.read(); if (done) break; buffer += decoder.decode(value, { stream: true }); const events = buffer.split('\n\n'); buffer = events.pop() ?? ''; for (const event of events) { const kind = event.match(/^event: (.+)$/m)?.[1]; const raw = event.match(/^data: (.+)$/m)?.[1]; if (!kind || !raw) continue; const data = JSON.parse(raw); if (kind === 'sources') update({ sources: data.sources, ...(data.question_range ? { questionRange: data.question_range } : {}) }); if (kind === 'token') setMessages((m) => m.map((x) => x.id === assistantId ? { ...x, text: x.text + data.text } : x)); if (kind === 'notice') update({ notice: data }); if (kind === 'done') completed = true; if (kind === 'error') { const error = Object.assign(new Error(data.message), { code: data.code }); throw error; } } }
+      while (true) {
+        const { done, value } = await reader.read(); if (done) break;
+        buffer += decoder.decode(value, { stream: true }); const events = buffer.split('\n\n'); buffer = events.pop() ?? '';
+        for (const event of events) {
+          const kind = event.match(/^event: (.+)$/m)?.[1]; const raw = event.match(/^data: (.+)$/m)?.[1]; if (!kind || !raw) continue;
+          if (!live()) return;
+          const data = JSON.parse(raw);
+          if (kind === 'session') {
+            searchQuestion = data.search_question;
+            update({ searchQuestion: data.search_question });
+            if (typeof data.summary === 'string') {
+              const folded = Number(data.folded_turns) || 0;
+              setSession((s) => ({ summary: data.summary, turns: s.turns.slice(folded) }));
+              setMessages((m) => m.map((x) => x.id === userId ? { ...x, notes: [...(x.notes ?? []), SUMMARIZED_NOTE] } : x));
+            }
+          }
+          if (kind === 'sources') { sourcePaths = [...new Set((data.sources as ChatSource[]).map((x) => x.source_path).filter((x): x is string => Boolean(x)))].slice(0, MAX_TURN_SOURCE_PATHS); update({ sources: data.sources, ...(data.question_range ? { questionRange: data.question_range } : {}) }); }
+          if (kind === 'token') { answer += data.text; setMessages((m) => m.map((x) => x.id === assistantId ? { ...x, text: x.text + data.text } : x)); }
+          if (kind === 'notice') addNotice(data);
+          if (kind === 'done') completed = true;
+          if (kind === 'error') { const error = Object.assign(new Error(data.message), { code: data.code }); throw error; }
+        }
+      }
+      if (!live()) return;
       if (!completed) throw new Error('Chat stream ended before completion.');
+      // Only a finished answer (fallback included) joins memory.
+      const turn = { question: searchQuestion.slice(0, MAX_TURN_QUESTION_CHARS), answer: answer.slice(0, MAX_TURN_ANSWER_CHARS), source_paths: sourcePaths };
+      setSession((s) => ({ ...s, turns: [...s.turns, turn] }));
       setError(null);
     } catch (err) {
+      if (!live()) return; // a Reset stopped this stream; its AbortError is not an error
       const e = err as Error & { code?: string };
       setMessages((m) => m.map((message) => message.id === assistantId ? {
         ...message,
         text: message.text || 'Sorry, I could not answer that right now. Please try again in a moment — if the problem persists, the service may be temporarily unavailable.',
-        notice: message.notice ?? {
-          code: e.code ?? 'INTERNAL_ERROR',
+        notices: [...message.notices, {
+          code: (e.code ?? 'INTERNAL_ERROR') as ChatNotice['code'],
           message: 'The request to the knowledge base failed.',
           reason: e.message,
-        },
+        }],
       } : message));
     } finally {
-      setChatLoading(false);
+      if (live()) { setChatLoading(false); if (abortRef.current === controller) abortRef.current = null; }
     }
   };
 
@@ -636,6 +715,11 @@ export default function App() {
           <div className="px-5 py-4 border-b border-stone-100 flex items-center gap-2">
             <MessageSquare size={16} className="text-emerald-700" />
             <h2 className="font-semibold text-sm">Ask your knowledge base</h2>
+            {messages.length > 0 && (
+              <button type="button" className="reset-chat" onClick={handleReset}>
+                <RotateCcw size={12} /> Reset conversation
+              </button>
+            )}
           </div>
 
           <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
@@ -649,7 +733,9 @@ export default function App() {
               </div>
             )}
             {messages.map((m, i) => (
-              <div key={i} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
+              <Fragment key={i}>
+              {m.notes?.map((note) => <div key={note} role="note" className="session-note"><span>{note}</span></div>)}
+              <div className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
                 <div
                   className={`max-w-[80%] rounded-2xl px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap ${
                     m.role === 'user'
@@ -658,10 +744,11 @@ export default function App() {
                   }`}
                 >
                   {m.role === 'assistant' ? <AssistantAnswer text={m.text} jiraBaseUrl={jiraBaseUrl} /> : m.text}
+                  {m.role === 'assistant' && m.searchQuestion && m.question && m.searchQuestion.trim() !== m.question.trim() && <p className="question-range">Searched as: {m.searchQuestion}</p>}
                   {m.range && <div className="range-note">Range: {m.range}</div>}
                   {m.allDates && <div className="range-note">Range: all dates</div>}
-                  {m.questionRange && <QuestionRangeNote range={m.questionRange} busy={chatLoading} onSearchAll={() => { if (m.question) void handleChat(m.question); }} />}
-                  {m.notice && <ChatNoticeBanner notice={m.notice} />}
+                  {m.questionRange && <QuestionRangeNote range={m.questionRange} busy={chatLoading} onSearchAll={() => { const again = m.searchQuestion ?? m.question; if (again) void handleChat(again); }} />}
+                  {m.notices.map((notice, k) => <ChatNoticeBanner key={k} notice={notice} />)}
                   {m.sources && m.sources.length > 0 && (
                     <div className="mt-3 pt-3 border-t border-stone-300/50 space-y-1">
                       {m.sources.map((s, j) => (
@@ -673,6 +760,7 @@ export default function App() {
                   )}
                 </div>
               </div>
+              </Fragment>
             ))}
             {chatLoading && (
               <div className="flex justify-start">
@@ -701,6 +789,7 @@ export default function App() {
               }}
             >
               <input
+                ref={questionRef}
                 value={question}
                 onChange={(e) => setQuestion(e.target.value)}
                 placeholder="Ask a question about your documents..."

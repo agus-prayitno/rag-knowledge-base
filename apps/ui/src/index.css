@@ -72,3 +72,8 @@ main>section:nth-child(2) form { display:flex; gap:.5rem; } main>section:nth-chi
 li .date-row { margin-top:.35rem; }
 li .date-row button[type="submit"] { padding:.3rem .6rem; }
 .date-pill { margin-top:.25rem; color:#78716c !important; }
+.reset-chat { margin-left:auto; display:inline-flex; align-items:center; gap:.3rem; padding:.2rem .6rem; border-radius:.5rem; background:#fff; border:1px solid #d6d3d1; color:#57534e; font-size:.75rem; font-weight:500; }
+.reset-chat:hover { background:#f5f5f4; }
+.session-note { display:flex; align-items:center; gap:.75rem; font-size:.7rem; color:#78716c; }
+.session-note::before, .session-note::after { content:''; flex:1; border-top:1px solid #e7e5e4; }
+.session-note span { text-align:center; }

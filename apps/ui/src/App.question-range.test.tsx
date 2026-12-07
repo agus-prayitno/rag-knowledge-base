@@ -92,7 +92,7 @@ describe('range read from the question', () => {
     fireEvent.change(view.getByLabelText('From date'), { target: { value: '2026-03-01' } });
     fireEvent.click(view.getByRole('button', { name: 'Search all dates' }));
     await waitFor(() => expect(view.getByText('wide')).toBeTruthy());
-    expect(chats[1]).toEqual({ question: 'RMG last month', today: expect.any(String), infer_range: false });
+    expect(chats[1]).toEqual({ question: 'RMG last month', today: expect.any(String), infer_range: false, session: { summary: null, turns: [expect.objectContaining({ question: 'RMG last month' })] } });
     expect(view.getByText('Range: all dates')).toBeTruthy();
     // the typed question box was left alone, and the new answer carries no note
     expect(view.getAllByText(/Range from your question/)).toHaveLength(1);
@@ -190,7 +190,7 @@ describe('range read from the question', () => {
     fireEvent.change(view.getByLabelText('To date'), { target: { value: '2026-03-01' } });
     fireEvent.click(view.getByRole('button', { name: 'Search all dates' }));
     await waitFor(() => expect(view.getByText('wide')).toBeTruthy());
-    expect(chats[1]).toEqual({ question: 'RMG last month', today: expect.any(String), infer_range: false });
+    expect(chats[1]).toEqual({ question: 'RMG last month', today: expect.any(String), infer_range: false, session: { summary: null, turns: [expect.objectContaining({ question: 'RMG last month' })] } });
   });
 
   it('leaves the question box as you typed it when you search all dates (AC-14)', async () => {
