@@ -108,10 +108,10 @@ describe('document dates', () => {
     const upload = async (names: string[]) => {
       const files = names.map((name) => ({ name, text: async () => `content ${name}` }));
       fireEvent.change(view.container.querySelector('input[type=file]')!, { target: { files } });
-      await waitFor(() => expect(calls.filter((call) => call.url === '/api/rag/ingest').length).toBeGreaterThan(0));
+      await waitFor(() => expect(calls.filter((call) => call.url === '/api/rag/ingest/stream').length).toBeGreaterThan(0));
     };
     await upload(['plain.md']);
-    expect(calls.find((call) => call.url === '/api/rag/ingest')!.body!.files).toEqual([{ content: 'content plain.md', source_path: 'plain.md', source_name: 'plain.md' }]);
+    expect(calls.find((call) => call.url === '/api/rag/ingest/stream')!.body!.files).toEqual([{ content: 'content plain.md', source_path: 'plain.md', source_name: 'plain.md' }]);
 
     calls.length = 0;
     fireEvent.change(view.getByLabelText('Upload date'), { target: { value: '2026-03-14' } });
@@ -119,7 +119,7 @@ describe('document dates', () => {
     fireEvent.change(kind, { target: { value: 'closed' } });
     await waitFor(() => expect(view.container.querySelector('input[type=file]')).not.toBeNull());
     await upload(['a.md', 'b.md']);
-    expect(calls.find((call) => call.url === '/api/rag/ingest')!.body!.files).toEqual([
+    expect(calls.find((call) => call.url === '/api/rag/ingest/stream')!.body!.files).toEqual([
       { content: 'content a.md', source_path: 'a.md', source_name: 'a.md', event_date: '2026-03-14', date_kind: 'closed' },
       { content: 'content b.md', source_path: 'b.md', source_name: 'b.md', event_date: '2026-03-14', date_kind: 'closed' },
     ]);
@@ -128,7 +128,7 @@ describe('document dates', () => {
     fireEvent.change(kind, { target: { value: '' } });
     await waitFor(() => expect(view.container.querySelector('input[type=file]')).not.toBeNull());
     await upload(['c.md']);
-    expect(calls.find((call) => call.url === '/api/rag/ingest')!.body!.files).toEqual([{ content: 'content c.md', source_path: 'c.md', source_name: 'c.md', event_date: '2026-03-14', date_kind: null }]);
+    expect(calls.find((call) => call.url === '/api/rag/ingest/stream')!.body!.files).toEqual([{ content: 'content c.md', source_path: 'c.md', source_name: 'c.md', event_date: '2026-03-14', date_kind: null }]);
   });
 
   it('shows the date label on rows and edits, changes, and clears it through /api/rag/date (AC-11)', async () => {

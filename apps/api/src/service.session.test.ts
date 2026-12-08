@@ -36,7 +36,7 @@ class SpyEmbedder extends FakeEmbedder {
 
 async function setup(options: ConstructorParameters<typeof RagService>[3] = {}, key = 'key') {
   const embedder = new SpyEmbedder();
-  const logger = { warn: vi.fn() };
+  const logger = { warn: vi.fn(), info: vi.fn() };
   const service = new RagService(new MemoryRepository(), embedder, key, { logger, today: () => '2026-12-07', ...options });
   await service.ingest({ source_path: 'guide.md', content: 'RMG tickets were closed in November.', event_date: '2026-11-20', date_kind: 'closed' });
   embedder.texts = [];
@@ -233,5 +233,52 @@ describe('summary past the threshold (AC-9, AC-11)', () => {
     expect(events[1].data).toEqual({ search_question: 'standalone' });
     expect(calls.filter((c) => !c.url.includes(':streamGenerateContent'))[1].body.contents[0].parts[0].text).toContain('question 1');
     expect(logger.warn.mock.calls[0][0]).toMatchObject({ op: 'summarize', cause: 'provider', turns: 5 });
+  });
+});
+
+describe('follow up edge paths (AC-5, AC-9, AC-10)', () => {
+  it('answers an empty range without a generation call, after the session event', async () => {
+    const calls = mockProvider([() => auxReply('RMG tickets closed in March 2020')]);
+    const { service } = await setup();
+    const events = await collect(service.chatEvents('and in march 2020?', 5, undefined, undefined, { today: '2026-12-07' }, follow));
+    expect(events.map((e) => e.event)).toEqual(['session', 'sources', 'token', 'done']);
+    expect(events[3].data).toEqual({ finish_reason: 'stop' });
+    expect(calls.filter((c) => c.url.includes(':streamGenerateContent'))).toHaveLength(0);
+  });
+
+  it('still sends the session event, including a new summary, when retrieval then fails', async () => {
+    mockProvider([() => auxReply('New summary.'), () => auxReply('standalone')]);
+    const { service, embedder } = await setup({ sessionSummaryBytes: 100 });
+    vi.spyOn(embedder, 'embed').mockRejectedValue(new Error('boom'));
+    const five = { summary: null, turns: ['1', '2', '3', '4', '5'].map((n) => turn(`question ${n}`)) };
+    const events = await collect(service.chatEvents('next', 5, undefined, undefined, undefined, five));
+    expect(events.map((e) => e.event)).toEqual(['session', 'error']);
+    expect(events[0].data).toEqual({ search_question: 'standalone', summary: 'New summary.', folded_turns: 3 });
+    expect(events[1].data).toMatchObject({ code: 'EMBEDDING_PROVIDER_ERROR' });
+  });
+
+  it('cuts each earlier answer to 600 characters in the rewrite prompt only', async () => {
+    const calls = mockProvider([() => auxReply('standalone')]);
+    const { service } = await setup();
+    await collect(service.chatEvents('next', 5, undefined, undefined, undefined, { summary: null, turns: [turn('earlier', `${'a'.repeat(600)}TAIL`)] }));
+    const [rewrite] = calls.filter((c) => !c.url.includes(':streamGenerateContent'));
+    expect(rewrite.body.contents[0].parts[0].text).not.toContain('TAIL');
+    expect(rewrite.body.contents[0].parts[0].text).toContain('Keep any time phrase exactly as written');
+    expect(promptOf(calls)).toContain('TAIL');
+  });
+
+  it('strips one pair of wrapping quotes and collapses whitespace in the rewrite', async () => {
+    mockProvider([() => auxReply('  \u201CRMG   tickets\nclosed\u201D  ')]);
+    const { service } = await setup();
+    const events = await collect(service.chatEvents('next', 5, undefined, undefined, undefined, follow));
+    expect(events[0].data).toEqual({ search_question: 'RMG tickets closed' });
+  });
+
+  it('treats a summary only session (no turns) as a follow up', async () => {
+    const calls = mockProvider([() => auxReply('RMG tickets')]);
+    const { service } = await setup();
+    const events = await collect(service.chatEvents('which?', 5, undefined, undefined, undefined, { summary: 'Earlier talk about RMG.', turns: [] }));
+    expect(events[0].event).toBe('session');
+    expect(promptOf(calls)).toContain('Summary: Earlier talk about RMG.');
   });
 });

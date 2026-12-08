@@ -77,3 +77,16 @@ li .date-row button[type="submit"] { padding:.3rem .6rem; }
 .session-note { display:flex; align-items:center; gap:.75rem; font-size:.7rem; color:#78716c; }
 .session-note::before, .session-note::after { content:''; flex:1; border-top:1px solid #e7e5e4; }
 .session-note span { text-align:center; }
+
+/* Upload progress rows */
+.sr-only { position:absolute; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0,0,0,0); white-space:nowrap; border:0; }
+.upload-rows { list-style:none; margin:0; padding:0; display:flex; flex-direction:column; gap:.4rem; }
+.upload-row { display:flex; flex-wrap:wrap; align-items:center; gap:.15rem .6rem; padding:.45rem .6rem; border:1px solid #e7e5e4; border-radius:.5rem; font-size:.8125rem; background:#fff; }
+.upload-row[data-status="failed"] { border-color:#fca5a5; background:#fef2f2; }
+.upload-row[data-status="saved"] { border-color:#a7f3d0; }
+.upload-name { flex:1 1 8rem; min-width:0; font-weight:500; overflow-wrap:anywhere; }
+.upload-status { flex:0 1 auto; color:#57534e; overflow-wrap:anywhere; }
+.retry-failed { align-self:flex-start; border-radius:.5rem; padding:.4rem .8rem; background:#047857; color:#fff; font-size:.8125rem; }
+.retry-failed:hover:not(:disabled) { background:#065f46; }
+.upload-hint { flex:0 0 auto; font-size:.6875rem; color:#b45309; }
+.upload-row progress { flex:1 1 100%; width:100%; height:.4rem; accent-color:#047857; }

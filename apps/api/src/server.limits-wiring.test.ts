@@ -5,6 +5,7 @@ const state = vi.hoisted(() => ({
   serviceArgs: undefined as unknown[] | undefined,
   warn: [] as Array<[Record<string, unknown>, string]>,
   logBound: false,
+  appArgs: undefined as unknown[] | undefined,
 }));
 
 vi.mock('pg', () => ({ Pool: class { async end() {} } }));
@@ -14,16 +15,19 @@ vi.mock('./service.js', () => ({
   RagService: class { constructor(...args: unknown[]) { state.serviceArgs = args; } },
 }));
 vi.mock('./app.js', () => ({
-  buildApp: () => ({
-    log: { warn: (details: Record<string, unknown>, message: string) => { state.warn.push([details, message]); } },
-    addHook: () => undefined,
-    listen: async () => undefined,
-  }),
+  buildApp: (...args: unknown[]) => {
+    state.appArgs = args;
+    return {
+      log: { warn: (details: Record<string, unknown>, message: string) => { state.warn.push([details, message]); } },
+      addHook: () => undefined,
+      listen: async () => undefined,
+    };
+  },
 }));
 
 import { startServer } from './server.js';
 
-afterEach(() => { state.embedderArgs = undefined; state.serviceArgs = undefined; state.warn = []; });
+afterEach(() => { state.appArgs = undefined; state.embedderArgs = undefined; state.serviceArgs = undefined; state.warn = []; });
 
 const base = { DATABASE_URL: 'postgresql://db', DATABASE_SSL: 'false', GEMINI_API_KEY: 'k' };
 
@@ -52,6 +56,27 @@ describe('startServer provider limits', () => {
   });
 });
 
+describe('startServer bulk embedding settings (AC-18)', () => {
+  it('passes the five settings to the embedder, with one shared quota window', async () => {
+    await startServer({
+      ...base, GEMINI_EMBED_BATCH_SIZE: '20', GEMINI_EMBED_BATCH_TIMEOUT_MS: '5000', GEMINI_EMBED_BULK_ATTEMPTS: '3',
+      GEMINI_EMBED_RETRY_MAX_WAIT_MS: '60000', GEMINI_EMBED_TEXTS_PER_MINUTE: '200',
+    });
+    expect(state.embedderArgs).toMatchObject({ batchSize: 20, batchTimeoutMs: 5000, batchAttempts: 3, retryMaxWaitMs: 60000 });
+    const quota = (state.embedderArgs as { quota: { budget: number; bulkBudget: number } }).quota;
+    expect(quota.budget).toBe(200);
+    expect(quota.bulkBudget).toBe(180);
+    expect(state.warn).toEqual([]);
+  });
+
+  it('uses the defaults and warns once per bad variable', async () => {
+    await startServer({ ...base, GEMINI_EMBED_BATCH_SIZE: '500', GEMINI_EMBED_TEXTS_PER_MINUTE: 'lots' });
+    expect(state.embedderArgs).toMatchObject({ batchSize: 30, batchTimeoutMs: 30000, batchAttempts: 4, retryMaxWaitMs: 90000 });
+    expect((state.embedderArgs as { quota: { budget: number } }).quota.budget).toBe(100);
+    expect(state.warn).toHaveLength(2);
+  });
+});
+
 describe('startServer APP_TIMEZONE', () => {
   const todayFor = async (env: Record<string, string>, instant: string) => {
     vi.useFakeTimers({ toFake: ['Date'] });
@@ -74,5 +99,22 @@ describe('startServer APP_TIMEZONE', () => {
     expect(await todayFor({ APP_TIMEZONE: 'Mars/Base' }, '2026-11-30T20:00:00Z')).toBe('2026-11-30');
     expect(state.warn).toHaveLength(1);
     expect(state.warn[0][1]).toContain('APP_TIMEZONE');
+  });
+});
+
+describe('startServer chat session settings (AC-13, AC-14)', () => {
+  it('passes the aux deadline and summary threshold to the service and the caps to the app', async () => {
+    await startServer({ ...base, GEMINI_AUX_TIMEOUT_MS: '4000', CHAT_SESSION_SUMMARY_BYTES: '4096', CHAT_SESSION_MAX_BYTES: '9000', CHAT_SESSION_MAX_TURNS: '7' });
+    expect(state.serviceArgs?.[3]).toMatchObject({ auxTimeoutMs: 4000, sessionSummaryBytes: 4096 });
+    expect(state.appArgs?.[3]).toEqual({ maxBytes: 9000, maxTurns: 7 });
+    expect(state.warn).toEqual([]);
+  });
+
+  it('uses defaults and logs one warning per bad session variable', async () => {
+    await startServer({ ...base, GEMINI_AUX_TIMEOUT_MS: '5', CHAT_SESSION_MAX_TURNS: 'many' });
+    expect(state.serviceArgs?.[3]).toMatchObject({ auxTimeoutMs: 8000, sessionSummaryBytes: 16384 });
+    expect(state.appArgs?.[3]).toEqual({ maxBytes: 65536, maxTurns: 20 });
+    expect(state.warn.map(([, message]) => message).join('\n')).toMatch(/GEMINI_AUX_TIMEOUT_MS[\s\S]*CHAT_SESSION_MAX_TURNS/);
+    expect(state.warn).toHaveLength(2);
   });
 });

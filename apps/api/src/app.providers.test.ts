@@ -56,7 +56,10 @@ describe('provider limits at the HTTP edge', () => {
       payload: { files: [{ source_path: 'a.md', content: 'one' }, { source_path: 'b.md', content: 'two' }] },
     });
     expect(response.statusCode).toBe(207);
-    expect(response.json().failed).toEqual([{ source_path: 'a.md', error: 'Embedding provider rate limited the request' }]);
+    expect(response.json().failed).toEqual([{
+      source_path: 'a.md', error: 'Embedding provider rate limited the request',
+      code: 'EMBEDDING_PROVIDER_ERROR', stage: 'embed', retryable: false,
+    }]);
     expect(response.json().succeeded).toHaveLength(1);
     await app.close();
   });
@@ -67,7 +70,10 @@ describe('provider limits at the HTTP edge', () => {
     const app = buildApp(new RagService(new MemoryRepository(), embedder));
     for (const [name, args] of [['search_knowledge_base', { question: 'hello' }], ['ingest_document', { source_path: 'a.md', content: 'x' }]] as const) {
       const result = (await call(app, name, args)).json().result;
-      expect(result).toEqual({ content: [{ type: 'text', text: 'Embedding provider timed out after 15s' }], isError: true });
+      expect(result.isError).toBe(true);
+      expect(result.content[0]).toEqual({ type: 'text', text: 'Embedding provider timed out after 15s' });
+      // Only ingest adds the structured failure as a second item.
+      expect(result.content).toHaveLength(name === 'ingest_document' ? 2 : 1);
     }
     await app.close();
   });

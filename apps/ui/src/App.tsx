@@ -1,4 +1,5 @@
 import { Fragment, useState, useRef, useEffect, type ReactNode } from 'react';
+import { readSse } from './sse.js';
 import {
   Send, Loader2, FileText, MessageSquare, Trash2, FilePlus2, BookOpen, Sparkles,
   Tag, Search, X, FolderOpen, AlertTriangle, CalendarDays, RotateCcw,
@@ -31,6 +32,42 @@ interface ChatSource {
 }
 
 type KindChoice = '' | DateKind;
+
+/** One line per selected file while it uploads. */
+interface UploadRow {
+  name: string;
+  status: 'waiting' | 'preparing' | 'embedding' | 'saving' | 'saved' | 'failed';
+  chunksTotal: number;
+  chunksReady: number;
+  chunksReused: number;
+  /** `saved`: how many chunks were stored. `failed`: why. */
+  chunks?: number;
+  message?: string;
+  retryable?: boolean;
+  /** Highest `attempt` seen in a `retry` event since the last `progress`. */
+  retryAttempt?: number;
+  retryMax?: number;
+  /** The newest wait the server told us about. A `progress` clears a retry wait, but a quota wait stays until `until` (epoch ms) passes, since a later group may still be waiting. */
+  wait?: { kind: 'retry' | 'quota'; until: number };
+}
+
+const waitSeconds = (until: number, now: number) => Math.max(1, Math.ceil((until - now) / 1000));
+const activeWait = (row: UploadRow, now: number) => (row.wait && row.wait.until > now ? row.wait : undefined);
+
+function uploadStatusText(row: UploadRow, now: number): string {
+  const wait = activeWait(row, now);
+  switch (row.status) {
+    case 'waiting': return 'Waiting';
+    case 'preparing': return 'Preparing';
+    case 'embedding':
+      if (wait?.kind === 'retry') return `Retrying, waiting ${waitSeconds(wait.until, now)}s (attempt ${row.retryAttempt} of ${row.retryMax})`;
+      if (wait?.kind === 'quota') return `Waiting for quota, about ${waitSeconds(wait.until, now)}s`;
+      return `Embedding ${row.chunksReady} / ${row.chunksTotal}${row.chunksReused > 0 ? ` (${row.chunksReused} reused)` : ''}`;
+    case 'saving': return 'Saving';
+    case 'saved': return `Saved (${row.chunks} chunks)`;
+    case 'failed': return `Failed: ${row.message}`;
+  }
+}
 
 interface ChatNotice {
   code: string;
@@ -304,6 +341,11 @@ export default function App() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [savingTag, setSavingTag] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadRows, setUploadRows] = useState<UploadRow[]>([]);
+  const [uploadNotice, setUploadNotice] = useState('');
+  const ingestAbortRef = useRef<AbortController | null>(null);
+  // The files and date of the most recent upload, so `Retry failed` can send some of them again.
+  const lastUploadRef = useRef<{ files: File[]; date: string; kind: KindChoice }>({ files: [], date: '', kind: '' });
   const [editingDateId, setEditingDateId] = useState<string | null>(null);
   const [savingDate, setSavingDate] = useState(false);
   const [uploadDate, setUploadDate] = useState('');
@@ -369,41 +411,91 @@ export default function App() {
     return true;
   });
 
-  const handleIngest = async (files: FileList | null) => {
+  // Re-render once a second while a wait is showing, so its countdown moves and an expired quota wait goes away.
+  const anyWait = uploadRows.some((row) => row.wait !== undefined);
+  const [, setTick] = useState(0);
+  useEffect(() => {
+    if (!anyWait) return;
+    const id = setInterval(() => setTick((n) => n + 1), 1000);
+    return () => clearInterval(id);
+  }, [anyWait]);
+
+  // Leaving the page cancels a running upload; the server stops embedding when the request closes.
+  useEffect(() => () => { ingestAbortRef.current?.abort(); }, []);
+
+  const handleIngest = async (files: FileList | File[] | null, date = uploadDate, kind: KindChoice = uploadKind) => {
     if (!files || files.length === 0 || uploading) return;
     setError(null);
     setUploading(true);
-    const names = Array.from(files).map((f) => f.name);
+    setUploadNotice('');
+    const picked = Array.from(files);
+    lastUploadRef.current = { files: picked, date, kind };
+    setUploadRows(picked.map((file) => ({ name: file.name, status: 'waiting', chunksTotal: 0, chunksReady: 0, chunksReused: 0 })));
+    const controller = new AbortController();
+    ingestAbortRef.current = controller;
+    // `current` is the row the server is working on (set by `file_start`); every other event belongs to it.
+    let current = -1;
+    let finished = false;
+    const change = (index: number, patch: Partial<UploadRow>) => setUploadRows((rows) => rows.map((row, i) => i === index ? { ...row, ...patch } : row));
+    const update = (index: number, next: (row: UploadRow) => Partial<UploadRow>) => setUploadRows((rows) => rows.map((row, i) => i === index ? { ...row, ...next(row) } : row));
+    const announce = (text: string) => setUploadNotice(text);
     try {
       const requests = [];
-      for (const file of Array.from(files)) {
+      for (const file of picked) {
         const content = await file.text();
         // An empty date sends neither field, so re uploads keep their stored dates.
         requests.push({
           content, source_path: file.name, source_name: file.name,
-          ...(uploadDate ? { event_date: uploadDate, date_kind: uploadKind || null } : {}),
+          ...(date ? { event_date: date, date_kind: kind || null } : {}),
         });
       }
-      const summary = await callApi<{
-        succeeded: { source_path: string; chunk_count: number }[];
-        failed: { source_path: string; error: string }[];
-      }>('ingest', { method: 'POST', body: JSON.stringify({ files: requests }) });
-      await refreshDocuments();
-      if (summary.failed.length > 0) {
-        setError(
-          `${summary.failed.length} of ${names.length} document(s) failed to process:\n` +
-            summary.failed.map((f) => `${f.source_path} — ${f.error}`).join('\n'),
-        );
+      const res = await fetch(`${API_BASE}/ingest/stream`, { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ files: requests }) });
+      if (!res.ok || !res.body) {
+        const envelope = (await res.json().catch(() => null) as { error?: { message?: string } } | null)?.error;
+        throw Object.assign(new Error(envelope?.message ?? `Request failed (${res.status}). Please try again shortly.`), { http: true });
       }
+      await readSse(res.body, (kind, data) => {
+        if (kind === 'file_start') { current = data.index; change(current, { status: 'preparing' }); }
+        if (kind === 'progress') {
+          const ready = data.chunks_ready >= data.chunks_total;
+          update(current, (row) => ({
+            wait: !ready && row.wait?.kind === 'quota' && row.wait.until > Date.now() ? row.wait : undefined, status: ready ? 'saving' : 'embedding', chunksTotal: data.chunks_total, chunksReady: data.chunks_ready, chunksReused: data.chunks_reused, retryAttempt: 0 }));
+        }
+        if (kind === 'retry') {
+          update(current, (row) => ({ status: 'embedding', retryAttempt: Math.max(row.retryAttempt ?? 0, data.attempt), retryMax: data.max_attempts, wait: { kind: 'retry', until: Date.now() + data.wait_ms } }));
+        }
+        if (kind === 'quota_wait') change(current, { status: 'embedding', wait: { kind: 'quota', until: Date.now() + data.wait_ms } });
+        if (kind === 'file_done') { change(current, { status: 'saved', chunks: data.chunk_count }); announce(`${data.source_path}: saved, ${data.chunk_count} chunks`); }
+        if (kind === 'file_failed') { change(current, { status: 'failed', message: data.error, retryable: data.retryable }); announce(`${data.source_path}: failed. ${data.error}`); }
+        if (kind === 'error') throw Object.assign(new Error(data.message), { server: true });
+        if (kind === 'done') finished = true;
+      });
+      if (!finished) throw new Error('connection lost');
     } catch (err) {
-      const reason = err instanceof Error ? err.message : 'Unknown error';
-      setError(
-        `Upload failed before the server could finish. No changes were verified for:\n` +
-          names.map((n) => `${n} — ${reason}`).join('\n'),
-      );
+      // Leaving the page aborts the request; there is nobody left to tell.
+      if (controller.signal.aborted) return;
+      // Only an HTTP answer or a server `error` event carries a message worth showing; a read or network failure is a lost connection.
+      const known = (err as { http?: boolean; server?: boolean }).http || (err as { server?: boolean }).server;
+      const reason = known && err instanceof Error ? err.message : 'connection lost';
+      // A file the server already finished stays as it is; the rest could not be confirmed.
+      setUploadRows((rows) => rows.map((row) => row.status === 'saved' || row.status === 'failed'
+        ? row
+        : { ...row, status: 'failed', message: reason, retryable: !(err as { http?: boolean }).http }));
+      if ((err as { http?: boolean }).http) setError(reason);
     } finally {
-      setUploading(false);
+      if (!controller.signal.aborted) {
+        if (ingestAbortRef.current === controller) ingestAbortRef.current = null;
+        setUploading(false);
+        await refreshDocuments();
+      }
     }
+  };
+
+  const retryFailed = () => {
+    const { files, date, kind } = lastUploadRef.current;
+    // Rows and files are in the same order; send again only the failures that may succeed next time.
+    const again = files.filter((_, index) => uploadRows[index]?.status === 'failed' && uploadRows[index]?.retryable);
+    void handleIngest(again, date, kind);
   };
 
   const handleDelete = async (doc: DocumentRow) => {
@@ -490,30 +582,24 @@ export default function App() {
       const body = { question: q, today: localToday(), ...(isFollowUp(sent) ? { session: sent } : {}), ...(allDates ? { infer_range: false } : { ...(rangeFrom ? { date_from: rangeFrom } : {}), ...(rangeTo ? { date_to: rangeTo } : {}) }) };
       const res = await fetch(`${API_BASE}/chat`, { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
       if (!res.ok || !res.body) throw new Error(`Chat request failed (${res.status})`);
-      const reader = res.body.getReader(); const decoder = new TextDecoder(); let buffer = ''; let completed = false;
-      while (true) {
-        const { done, value } = await reader.read(); if (done) break;
-        buffer += decoder.decode(value, { stream: true }); const events = buffer.split('\n\n'); buffer = events.pop() ?? '';
-        for (const event of events) {
-          const kind = event.match(/^event: (.+)$/m)?.[1]; const raw = event.match(/^data: (.+)$/m)?.[1]; if (!kind || !raw) continue;
-          if (!live()) return;
-          const data = JSON.parse(raw);
-          if (kind === 'session') {
-            searchQuestion = data.search_question;
-            update({ searchQuestion: data.search_question });
-            if (typeof data.summary === 'string') {
-              const folded = Number(data.folded_turns) || 0;
-              setSession((s) => ({ summary: data.summary, turns: s.turns.slice(folded) }));
-              setMessages((m) => m.map((x) => x.id === userId ? { ...x, notes: [...(x.notes ?? []), SUMMARIZED_NOTE] } : x));
-            }
+      let completed = false;
+      await readSse(res.body, (kind, data) => {
+        if (!live()) return false;
+        if (kind === 'session') {
+          searchQuestion = data.search_question;
+          update({ searchQuestion: data.search_question });
+          if (typeof data.summary === 'string') {
+            const folded = Number(data.folded_turns) || 0;
+            setSession((s) => ({ summary: data.summary, turns: s.turns.slice(folded) }));
+            setMessages((m) => m.map((x) => x.id === userId ? { ...x, notes: [...(x.notes ?? []), SUMMARIZED_NOTE] } : x));
           }
-          if (kind === 'sources') { sourcePaths = [...new Set((data.sources as ChatSource[]).map((x) => x.source_path).filter((x): x is string => Boolean(x)))].slice(0, MAX_TURN_SOURCE_PATHS); update({ sources: data.sources, ...(data.question_range ? { questionRange: data.question_range } : {}) }); }
-          if (kind === 'token') { answer += data.text; setMessages((m) => m.map((x) => x.id === assistantId ? { ...x, text: x.text + data.text } : x)); }
-          if (kind === 'notice') addNotice(data);
-          if (kind === 'done') completed = true;
-          if (kind === 'error') { const error = Object.assign(new Error(data.message), { code: data.code }); throw error; }
         }
-      }
+        if (kind === 'sources') { sourcePaths = [...new Set((data.sources as ChatSource[]).map((x) => x.source_path).filter((x): x is string => Boolean(x)))].slice(0, MAX_TURN_SOURCE_PATHS); update({ sources: data.sources, ...(data.question_range ? { questionRange: data.question_range } : {}) }); }
+        if (kind === 'token') { answer += data.text; setMessages((m) => m.map((x) => x.id === assistantId ? { ...x, text: x.text + data.text } : x)); }
+        if (kind === 'notice') addNotice(data);
+        if (kind === 'done') completed = true;
+        if (kind === 'error') { const error = Object.assign(new Error(data.message), { code: data.code }); throw error; }
+      });
       if (!live()) return;
       if (!completed) throw new Error('Chat stream ended before completion.');
       // Only a finished answer (fallback included) joins memory.
@@ -577,27 +663,37 @@ export default function App() {
             </div>
 
             <div className="px-5 py-4 border-b border-stone-100 space-y-3">
-              {uploading ? (
-                <div className="flex items-center justify-center gap-2 w-full px-4 py-3 rounded-lg border-2 border-dashed border-emerald-300 bg-emerald-50 text-sm text-emerald-800">
-                  <Loader2 size={16} className="animate-spin" />
-                  Document upload in progress
-                </div>
-              ) : (
-                <label className="flex items-center justify-center gap-2 w-full px-4 py-3 rounded-lg border-2 border-dashed border-stone-300 text-sm text-stone-600 cursor-pointer hover:border-emerald-600 hover:text-emerald-700 transition-colors">
-                  <FilePlus2 size={16} />
-                  Upload .md or .txt files
-                  <input
-                    type="file"
-                    multiple
-                    accept=".md,.markdown,.txt,.text"
-                    className="hidden"
-                    onChange={(e) => {
-                      handleIngest(e.target.files);
-                      e.target.value = '';
-                    }}
-                  />
-                </label>
+              <label className={`flex items-center justify-center gap-2 w-full px-4 py-3 rounded-lg border-2 border-dashed text-sm transition-colors ${uploading ? 'border-emerald-300 bg-emerald-50 text-emerald-800 cursor-not-allowed' : 'border-stone-300 text-stone-600 cursor-pointer hover:border-emerald-600 hover:text-emerald-700'}`}>
+                {uploading ? <Loader2 size={16} className="animate-spin" /> : <FilePlus2 size={16} />}
+                {uploading ? 'Uploading, you can leave this tab open' : 'Upload .md or .txt files'}
+                <input
+                  type="file"
+                  multiple
+                  accept=".md,.markdown,.txt,.text"
+                  className="hidden"
+                  disabled={uploading}
+                  onChange={(e) => {
+                    handleIngest(e.target.files);
+                    e.target.value = '';
+                  }}
+                />
+              </label>
+              {uploadRows.length > 0 && (
+                <ul className="upload-rows" aria-label="Upload progress">
+                  {uploadRows.map((row, index) => (
+                    <li key={`${index}-${row.name}`} className="upload-row" data-status={row.status}>
+                      <span className="upload-name">{row.name}</span>
+                      <span className="upload-status">{uploadStatusText(row, Date.now())}</span>
+                      {row.status === 'embedding' && <progress aria-label={`Embedding ${row.name}`} max={row.chunksTotal} value={row.chunksReady} />}
+                      {row.status === 'failed' && row.retryable && <span className="upload-hint">Retry may help</span>}
+                    </li>
+                  ))}
+                </ul>
               )}
+              {uploadRows.some((row) => row.status === 'failed' && row.retryable) && (
+                <button type="button" className="retry-failed" disabled={uploading} onClick={retryFailed}>Retry failed</button>
+              )}
+              <div className="sr-only" role="status" aria-live="polite">{uploadNotice}</div>
               <div className="date-row">
                 <input type="date" aria-label="Upload date" value={uploadDate} onChange={(e) => setUploadDate(e.target.value)} />
                 <select aria-label="Upload date kind" value={uploadDate ? uploadKind : ''} disabled={!uploadDate} onChange={(e) => setUploadKind(e.target.value as KindChoice)}>

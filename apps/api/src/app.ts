@@ -3,8 +3,9 @@ import staticPlugin from '@fastify/static';
 import pressure from '@fastify/under-pressure';
 import {
   DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, MAX_SUMMARY_CHARS, MAX_TURN_ANSWER_CHARS, MAX_TURN_QUESTION_CHARS, MAX_TURN_SOURCE_PATHS,
-  parseDateRange, parseEventDate, sessionBytes, toErrorEnvelope, validationError, type ChatSession, type PublicConfig,
+  parseDateRange, parseEventDate, sessionBytes, toErrorEnvelope, validationError, type ChatSession, type IngestSseEvent, type PublicConfig,
 } from '@rag/domain';
+import { IngestStageError, toIngestFailure } from './ingest-failure.js';
 import type { ChatAsk, RagService } from './service.js';
 
 const sourcePathSchema = { type: 'string', minLength: 1, maxLength: 4096 } as const;
@@ -13,8 +14,10 @@ const tagSchema = { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }]
 const nullableTextSchema = (maxLength: number) => ({ type: ['string', 'null'], maxLength }) as const;
 const ingestFileSchema = {
   type: 'object', additionalProperties: false, required: ['source_path', 'content'],
-  properties: { source_path: sourcePathSchema, source_name: { type: 'string', minLength: 1, maxLength: 255 }, content: { type: 'string', minLength: 1, maxLength: 5_000_000 }, tag: tagSchema, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) },
+  properties: { source_path: sourcePathSchema, source_name: { type: 'string', minLength: 1, maxLength: 255 }, content: { type: 'string', maxLength: 5_000_000 }, tag: tagSchema, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) },
 } as const;
+
+const ingestBodySchema = { type: 'object', additionalProperties: false, required: ['files'], properties: { files: { type: 'array', minItems: 1, items: ingestFileSchema } } } as const;
 
 const toolDefinitions = {
   search_knowledge_base: { description: 'Search the knowledge base and return retrieved excerpts.', inputSchema: { type: 'object', additionalProperties: false, required: ['question'], properties: { question: { type: 'string', minLength: 1, maxLength: 20_000 }, top_k: { type: 'integer', minimum: 1, maximum: 20 }, date_from: nullableTextSchema(10), date_to: nullableTextSchema(10), today: nullableTextSchema(10), infer_range: { type: 'boolean' } } } },
@@ -64,6 +67,24 @@ function parseMcpArguments(name: ToolName, args: unknown): Record<string, unknow
 }
 async function writeSse(raw: { write(text: string): boolean; once(event: 'drain', listener: () => void): void }, text: string): Promise<void> { if (!raw.write(text)) await new Promise<void>((resolve) => raw.once('drain', resolve)); }
 
+interface SseSocket { write(text: string): boolean; once(event: 'drain', listener: () => void): unknown; off(event: 'drain', listener: () => void): unknown; destroyed: boolean; writableEnded: boolean }
+
+/**
+ * A writer that never hangs on a closed socket: it writes nothing once the request aborted or the socket is gone,
+ * and a wait for `drain` also ends when the request aborts.
+ */
+function abortSafeWriter(raw: SseSocket, signal: AbortSignal): (text: string) => Promise<void> {
+  return async (text) => {
+    if (signal.aborted || raw.destroyed || raw.writableEnded) return;
+    if (raw.write(text)) return;
+    await new Promise<void>((resolve) => {
+      const finish = () => { raw.off('drain', finish); signal.removeEventListener('abort', finish); resolve(); };
+      raw.once('drain', finish);
+      signal.addEventListener('abort', finish, { once: true });
+    });
+  };
+}
+
 /** Aborts when the client goes away before the response finished. Call `dispose` when the handler settles. */
 function watchDisconnect(raw: { writableEnded: boolean; on(event: 'close', listener: () => void): unknown; off(event: 'close', listener: () => void): unknown }) {
   const controller = new AbortController();
@@ -108,7 +129,24 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
   app.get('/api/rag/health', async () => ({ status: 'ok', embeddingConfigured: Boolean(process.env.GEMINI_API_KEY) }));
   app.get('/api/rag/config', async (): Promise<PublicConfig> => ({ jiraBaseUrl: jiraBaseUrlFromEnv(env), chatSession: { maxBytes: sessionLimits.maxBytes, maxTurns: sessionLimits.maxTurns } }));
   app.get('/api/rag/documents', async () => ({ documents: await service.documents() }));
-  app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest', { schema: { body: { type: 'object', additionalProperties: false, required: ['files'], properties: { files: { type: 'array', minItems: 1, items: ingestFileSchema } } } } }, async (request, reply) => { const watch = watchDisconnect(reply.raw); try { const result = await service.batch(request.body.files as Parameters<RagService['batch']>[0], watch.signal); reply.code(result.has_failures ? 207 : 200); return result; } finally { watch.dispose(); } });
+  app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest', { schema: { body: ingestBodySchema } }, async (request, reply) => { const watch = watchDisconnect(reply.raw); try { const result = await service.batch(request.body.files as Parameters<RagService['batch']>[0], watch.signal); reply.code(result.has_failures ? 207 : 200); return result; } finally { watch.dispose(); } });
+  app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest/stream', { schema: { body: ingestBodySchema } }, async (request, reply) => {
+    // The body is already validated, so a bad request got its normal 400 before this point.
+    reply.hijack(); reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+    const watch = watchDisconnect(reply.raw);
+    const write = abortSafeWriter(reply.raw, watch.signal);
+    const send = (event: IngestSseEvent) => write(`event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`);
+    const heartbeat = setInterval(() => { void write(': heartbeat\n\n'); }, 15_000);
+    // Events are written in order; the engine does not wait for the socket.
+    let pending: Promise<void> = Promise.resolve();
+    try {
+      const summary = await service.batch(request.body.files as Parameters<RagService['batch']>[0], watch.signal, (event) => { pending = pending.then(() => send(event)); });
+      await pending;
+      await send({ event: 'done', data: summary });
+    } catch (error) {
+      if (!watch.signal.aborted && !reply.raw.destroyed) { request.log.error({ err: error }, 'Ingest stream failed'); await pending.catch(() => undefined); await send({ event: 'error', data: { code: 'INTERNAL_ERROR', message: 'The upload could not be completed. Please try again.' } }); }
+    } finally { clearInterval(heartbeat); watch.dispose(); reply.raw.end(); }
+  });
   app.post<{ Body: { source_path: string } }>('/api/rag/delete', { schema: { body: { type: 'object', additionalProperties: false, required: ['source_path'], properties: { source_path: sourcePathSchema } } } }, async (request) => service.delete(request.body.source_path));
   app.post<{ Body: { source_path: string; tag: string | null } }>('/api/rag/tag', { schema: { body: { type: 'object', additionalProperties: false, required: ['source_path', 'tag'], properties: { source_path: sourcePathSchema, tag: tagSchema } } } }, async (request) => service.tag(request.body.source_path, request.body.tag));
   app.post<{ Body: { source_path: string; event_date: string | null; date_kind?: string | null } }>('/api/rag/date', { schema: { body: { type: 'object', additionalProperties: false, required: ['source_path', 'event_date'], properties: { source_path: sourcePathSchema, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) } } } }, async (request) => service.setDate(request.body.source_path, request.body.event_date, request.body.date_kind));
@@ -144,7 +182,11 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
         if (name === 'search_knowledge_base' || name === 'ingest_document') watch = watchDisconnect(reply.raw);
         switch (name as ToolName) { case 'search_knowledge_base': result = await service.chat(args.question as string, args.top_k as number | undefined, watch?.signal, parseDateRange(args.date_from, args.date_to), chatAsk(args.today, args.infer_range)); break; case 'ingest_document': result = await service.ingest(args as unknown as Parameters<RagService['ingest']>[0], watch?.signal); break; case 'set_document_date': result = await service.setDate(args.source_path as string, args.event_date as string | null, args.date_kind); break; case 'set_document_tag': result = await service.tag(args.source_path as string, args.tag as string | null); break; case 'delete_document': result = await service.delete(args.source_path as string); break; }
         return { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify(result) }], isError: false } };
-      } catch (error) { return { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: error instanceof Error ? error.message : String(error) }], isError: true } }; } finally { watch?.dispose(); }
+      } catch (error) {
+        const content: Array<{ type: 'text'; text: string }> = [{ type: 'text', text: error instanceof Error ? error.message : String(error) }];
+        if (error instanceof IngestStageError) { const { code, stage, retryable, attempts } = toIngestFailure(error, ''); content.push({ type: 'text', text: JSON.stringify({ code, stage, retryable, ...(attempts === undefined ? {} : { attempts }) }) }); }
+        return { jsonrpc: '2.0', id: body.id, result: { content, isError: true } };
+      } finally { watch?.dispose(); }
     }
     reply.code(404); return { jsonrpc: '2.0', id: body.id, error: { code: -32601, message: 'Method not found' } };
   });

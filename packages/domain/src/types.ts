@@ -1,7 +1,7 @@
 import type { QuestionRange } from './question-range.js';
 export type DateKind = 'closed' | 'occurred';
 export interface IngestCommandRequest { content: string; source_path: string; source_name?: string; tag?: string | null; event_date?: string | null; date_kind?: string | null }
-export interface IngestFileResult { file_id:string; source_path:string; source_name:string; chunk_count:number; updated_at:string; tag:string|null; event_date:string|null; date_kind:DateKind|null }
+export interface IngestFileResult { file_id:string; source_path:string; source_name:string; chunk_count:number; updated_at:string; tag:string|null; event_date:string|null; date_kind:DateKind|null; reused_chunks?:number }
 export type DocumentSummary = IngestFileResult;
 export interface DeleteFileResult { file_id:string; source_path:string; deleted_chunks:number }
 export interface SetDateResult { file_id:string; source_path:string; event_date:string|null; date_kind:DateKind|null }
@@ -11,7 +11,23 @@ export type RagErrorCode='VALIDATION_ERROR'|'NOT_FOUND'|'DIMENSION_MISMATCH'|'EM
 export type ChatNoticeCode = RagErrorCode|'FOLLOW_UP_NOT_REWRITTEN'|'SESSION_NOT_SUMMARIZED';
 export interface ChatNotice { code:ChatNoticeCode; message:string; reason?:string }
 export interface ChatGenerationResult { answer:string; sources:ChatSource[]; notice?:ChatNotice; question_range?:QuestionRange }
-export interface BatchSummary<T> { succeeded:T[]; failed:{source_path:string;error:string}[]; has_failures:boolean }
+export type IngestStage = 'validate' | 'embed' | 'store';
+/** Why one file of an ingest failed: which step, and whether trying again may help. */
+export interface IngestFailure { source_path:string; error:string; code:RagErrorCode; stage:IngestStage; retryable:boolean; attempts?:number }
+export interface BatchSummary<T> { succeeded:T[]; failed:IngestFailure[]; has_failures:boolean }
+export type IngestRetryCause = 'timeout' | 'rate_limited' | 'server' | 'network';
+export interface IngestProgressData { source_path:string; chunks_total:number; chunks_ready:number; chunks_reused:number }
+export interface IngestRetryData { source_path:string; group:number; attempt:number; max_attempts:number; wait_ms:number; cause:IngestRetryCause }
+export interface IngestQuotaWaitData { source_path:string; group:number; wait_ms:number }
+export type IngestSseEvent =
+  | { event:'file_start'; data:{ source_path:string; index:number; total_files:number } }
+  | { event:'progress'; data:IngestProgressData }
+  | { event:'retry'; data:IngestRetryData }
+  | { event:'quota_wait'; data:IngestQuotaWaitData }
+  | { event:'file_done'; data:IngestFileResult }
+  | { event:'file_failed'; data:IngestFailure }
+  | { event:'done'; data:BatchSummary<IngestFileResult> }
+  | { event:'error'; data:{ code:RagErrorCode; message:string } };
 export interface SseEvent { event:'sources'|'session'|'token'|'notice'|'error'|'done'; data: Record<string, unknown> }
 export interface PublicConfig { jiraBaseUrl: string | null; chatSession: { maxBytes: number; maxTurns: number } }
 export const DEFAULT_CHUNK_SIZE=1000, DEFAULT_CHUNK_OVERLAP=200, DEFAULT_TOP_K=5, TAG_PATTERN=/^[a-z0-9][a-z0-9._-]{0,63}$/;

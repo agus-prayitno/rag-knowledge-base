@@ -3,6 +3,7 @@ import { DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, DEFAULT_SESSION_S
 import { Pool } from 'pg';
 import { buildApp } from './app.js';
 import { PgRepository } from './repository.js';
+import { QuotaWindow } from './quota.js';
 import { createDeferredLogger, type ProviderLogger } from './provider.js';
 import { GeminiEmbedder, RagService } from './service.js';
 
@@ -30,6 +31,11 @@ export interface ProviderLimits {
   firstTokenTimeoutMs: number;
   idleTimeoutMs: number;
   auxTimeoutMs: number;
+  embedBatchSize: number;
+  embedBatchTimeoutMs: number;
+  embedBulkAttempts: number;
+  embedRetryMaxWaitMs: number;
+  embedTextsPerMinute: number;
 }
 
 const providerLimitSettings = [
@@ -38,6 +44,11 @@ const providerLimitSettings = [
   { key: 'firstTokenTimeoutMs', variable: 'GEMINI_GENERATION_FIRST_TOKEN_TIMEOUT_MS', fallback: 20000, min: 1000, max: 300000 },
   { key: 'idleTimeoutMs', variable: 'GEMINI_GENERATION_IDLE_TIMEOUT_MS', fallback: 15000, min: 1000, max: 300000 },
   { key: 'auxTimeoutMs', variable: 'GEMINI_AUX_TIMEOUT_MS', fallback: 8000, min: 1000, max: 300000 },
+  { key: 'embedBatchSize', variable: 'GEMINI_EMBED_BATCH_SIZE', fallback: 30, min: 1, max: 100 },
+  { key: 'embedBatchTimeoutMs', variable: 'GEMINI_EMBED_BATCH_TIMEOUT_MS', fallback: 30000, min: 1000, max: 300000 },
+  { key: 'embedBulkAttempts', variable: 'GEMINI_EMBED_BULK_ATTEMPTS', fallback: 4, min: 1, max: 8 },
+  { key: 'embedRetryMaxWaitMs', variable: 'GEMINI_EMBED_RETRY_MAX_WAIT_MS', fallback: 90000, min: 1000, max: 120000 },
+  { key: 'embedTextsPerMinute', variable: 'GEMINI_EMBED_TEXTS_PER_MINUTE', fallback: 100, min: 10, max: 1000000 },
 ] as const;
 
 /** Reads the provider limits once; an unusable value falls back to its default with a warning. */
@@ -127,7 +138,16 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   const { settings: session, warnings: sessionWarnings } = chatSessionFromEnv(env);
   const warnings = [...limitWarnings, ...zoneWarnings, ...sessionWarnings];
   const logger = createDeferredLogger();
-  const embedder = new GeminiEmbedder({ timeoutMs: limits.embedTimeoutMs, concurrency: limits.embedConcurrency, logger });
+  const embedder = new GeminiEmbedder({
+    timeoutMs: limits.embedTimeoutMs,
+    concurrency: limits.embedConcurrency,
+    batchSize: limits.embedBatchSize,
+    batchTimeoutMs: limits.embedBatchTimeoutMs,
+    batchAttempts: limits.embedBulkAttempts,
+    retryMaxWaitMs: limits.embedRetryMaxWaitMs,
+    quota: new QuotaWindow(limits.embedTextsPerMinute),
+    logger,
+  });
   const pool = new Pool({ connectionString, ssl: env.DATABASE_SSL === 'false' ? false : { rejectUnauthorized: false } });
   const uiRoot = fileURLToPath(new URL('../../ui/dist/', import.meta.url));
   const app = buildApp(new RagService(new PgRepository(pool, embedder.dimensions), embedder, process.env.GEMINI_API_KEY, {

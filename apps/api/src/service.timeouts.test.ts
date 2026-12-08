@@ -29,7 +29,7 @@ async function collect(iterator: AsyncGenerator<SseEvent>) {
   return events;
 }
 
-async function ready(logger = { warn: vi.fn() }) {
+async function ready(logger = { warn: vi.fn(), info: vi.fn() }) {
   const service = new RagService(new MemoryRepository(), new FakeEmbedder(), 'key', { firstTokenTimeoutMs: 20000, idleTimeoutMs: 15000, logger });
   await service.ingest({ source_path: 'guide.md', content: 'Streaming sends tokens to the browser.' });
   return { service, logger };

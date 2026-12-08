@@ -37,9 +37,9 @@ describe('createDeferredLogger', () => {
     const logger = createDeferredLogger();
     const first = vi.fn();
     const second = vi.fn();
-    logger.bind({ warn: first });
+    logger.bind({ warn: first, info() {} });
     logger.warn({ n: 1 }, 'one');
-    logger.bind({ warn: second });
+    logger.bind({ warn: second, info() {} });
     logger.warn({ n: 2 }, 'two');
     logger.bind(undefined);
     logger.warn({ n: 3 }, 'three');

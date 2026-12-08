@@ -11,7 +11,7 @@ const quote = (identifier: string) => `"${identifier.replaceAll('"', '""')}"`;
 const unitVector = (dimension = 0) => Array.from({ length: 1536 }, (_unused, index) => index === dimension ? 1 : 0);
 const point = (overrides: Partial<Point> = {}): Point => ({
   point_id: 'point-1', file_id: 'file-1', chunk_index: 0, content_hash: 'hash-1', text: 'integration text', embedding: unitVector(),
-  source_path: 'test/a.md', source_name: 'a.md', tag: null, content_size: 16, ...overrides,
+  source_path: 'test/a.md', source_name: 'a.md', tag: null, content_size: 16, embedding_model: 'gemini-embedding-2', ...overrides,
 });
 
 suite('PostgreSQL pgvector repository', () => {
@@ -29,7 +29,7 @@ suite('PostgreSQL pgvector repository', () => {
     pool = new Pool({ connectionString: url.toString() });
     // Run every migration twice: the runner has no history ledger, so each file must be safe to rerun.
     for (let run = 0; run < 2; run++) {
-      for (const file of ['001_rag.sql', '002_document_dates.sql']) {
+      for (const file of ['001_rag.sql', '002_document_dates.sql', '003_chunk_reuse.sql']) {
         await pool.query(await readFile(fileURLToPath(new URL(`../../../migrations/${file}`, import.meta.url)), 'utf8'));
       }
     }
@@ -90,6 +90,18 @@ suite('PostgreSQL pgvector repository', () => {
     await expect(repo.setDate('nope', { date: 'keep' })).rejects.toMatchObject({ code: 'NOT_FOUND' });
     const listed = (await repo.documents()).find((document) => document.file_id === 'd-in-2');
     expect(listed).toMatchObject({ event_date: day(31), date_kind: 'occurred' });
+  });
+
+  it('finds stored vectors by hash and model, and backfills null models on a rerun', async () => {
+    await repo.replace([point({ point_id: 'r1', file_id: 'reuse', source_path: 'test/reuse.md', content_hash: 'hash-r', embedding: unitVector(3) })]);
+    const found = await repo.findEmbeddings(['hash-r', 'missing'], 'gemini-embedding-2');
+    expect([...found.keys()]).toEqual(['hash-r']);
+    expect(found.get('hash-r')).toEqual(unitVector(3));
+    expect((await repo.findEmbeddings(['hash-r'], 'other-model')).size).toBe(0);
+    await pool.query("update rag_chunks set embedding_model = null where point_id = 'r1'");
+    expect((await repo.findEmbeddings(['hash-r'], 'gemini-embedding-2')).size).toBe(0);
+    await pool.query(await readFile(fileURLToPath(new URL('../../../migrations/003_chunk_reuse.sql', import.meta.url)), 'utf8'));
+    expect((await repo.findEmbeddings(['hash-r'], 'gemini-embedding-2')).size).toBe(1);
   });
 
   it('rejects vectors with a dimension different from the index', async () => {

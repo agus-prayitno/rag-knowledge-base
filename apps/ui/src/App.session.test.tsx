@@ -206,3 +206,39 @@ describe('Search all dates inside a session (AC-15)', () => {
     expect(chats[2].session!.turns.map((t) => t.question)).toEqual(['RMG tickets', 'RMG tickets closed last month']);
   });
 });
+
+describe('notices and config fallbacks', () => {
+  it('titles the summary failure notice and shows it above the answer (AC-11)', async () => {
+    mockApi([sse(
+      ['notice', { code: 'SESSION_NOT_SUMMARIZED', message: "Couldn't summarize earlier messages; using them as they are." }],
+      ['session', { search_question: 'q' }], ['sources', { sources: [] }], ['token', { text: 'ok' }], ['done', {}],
+    )]);
+    const { view, ask, waitFor } = await setup();
+    ask('q');
+    await waitFor(() => expect(view.getByText('Earlier messages not summarized')).toBeTruthy());
+    expect(view.getByText("Couldn't summarize earlier messages; using them as they are.")).toBeTruthy();
+  });
+
+  it('uses the built in caps when the config request fails (AC-13)', async () => {
+    const chats: Body[] = [];
+    global.fetch = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === '/api/rag/chat') { chats.push(JSON.parse(String(init?.body))); return Promise.resolve(new Response(done(`a${chats.length}`))); }
+      if (url === '/api/rag/config') return Promise.reject(new Error('down'));
+      return Promise.resolve(Response.json({ documents: [] }));
+    }) as typeof fetch;
+    const { view, ask, waitFor } = await setup();
+    for (let i = 1; i <= 22; i += 1) { ask(`q${i}`); await waitFor(() => expect(view.getByText(`a${i}`)).toBeTruthy()); }
+    expect(chats[21].session!.turns).toHaveLength(20);
+    expect(chats[21].session!.turns[0].question).toBe('q2');
+  });
+
+  it('keeps From / To and the question box usable after Reset, with the button reachable by keyboard (AC-8)', async () => {
+    mockApi([done('a1')]);
+    const { view, ask, waitFor } = await setup();
+    ask('q'); await waitFor(() => expect(view.getByText('a1')).toBeTruthy());
+    const reset = view.getByRole('button', { name: /Reset conversation/ }) as HTMLButtonElement;
+    expect(reset.type).toBe('button');
+    expect(reset.disabled).toBe(false);
+  });
+});

@@ -5,7 +5,7 @@ describe('PrioritySemaphore', () => {
   it('limits holders to capacity and frees slots on release', async () => {
     const semaphore = new PrioritySemaphore(2);
     const a = await semaphore.acquire('bulk');
-    await semaphore.acquire('bulk');
+    await semaphore.acquire('interactive');
     expect(semaphore.available).toBe(0);
     a();
     a(); // idempotent
@@ -82,5 +82,32 @@ describe('PrioritySemaphore edge cases', () => {
     held();
     await Promise.all(all);
     expect(order).toEqual(['chat-a', 'chat-b', 'bulk']);
+  });
+});
+
+describe('PrioritySemaphore bulk ceiling', () => {
+  it('keeps one slot back from bulk so an interactive caller never waits behind a full bulk load', async () => {
+    const semaphore = new PrioritySemaphore(3);
+    const releaseA = await semaphore.acquire('bulk');
+    await semaphore.acquire('bulk');
+    let thirdGranted = false;
+    const third = semaphore.acquire('bulk').then((release) => { thirdGranted = true; return release; });
+    await Promise.resolve();
+    expect(thirdGranted).toBe(false);
+    expect(semaphore.available).toBe(1);
+    const chat = await semaphore.acquire('interactive');
+    expect(semaphore.available).toBe(0);
+    releaseA(); // a bulk holder leaves: the waiting bulk caller may now go
+    (await third)();
+    chat();
+    expect(semaphore.available).toBe(2);
+  });
+
+  it('lets bulk use the only slot when the capacity is 1, and never starves it after interactive work', async () => {
+    const semaphore = new PrioritySemaphore(1);
+    const release = await semaphore.acquire('bulk');
+    expect(semaphore.available).toBe(0);
+    release();
+    expect(semaphore.available).toBe(1);
   });
 });

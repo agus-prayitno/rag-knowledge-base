@@ -2,12 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ProviderError } from './provider.js';
 import { GeminiEmbedder, retryDelayMs } from './service.js';
 
+/** These tests cover the one text path used for chat questions; the bulk batch path has its own file. */
+const I = { priority: 'interactive' } as const;
 const vector = (n = 1) => new Response(JSON.stringify({ embedding: { values: [n] } }));
 const hang = (_url: unknown, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
   init.signal?.addEventListener('abort', () => reject(new DOMException('aborted', 'AbortError')), { once: true });
 });
 
-function embedder(logger = { warn: vi.fn() }, concurrency = 4) {
+function embedder(logger = { warn: vi.fn(), info: vi.fn() }, concurrency = 4) {
   return { logger, embedder: new GeminiEmbedder({ key: 'secret-key', timeoutMs: 1000, concurrency, logger }) };
 }
 
@@ -19,7 +21,7 @@ describe('GeminiEmbedder timeouts and retry', () => {
     const fetchMock = vi.fn().mockImplementationOnce(hang).mockResolvedValueOnce(vector(7));
     vi.stubGlobal('fetch', fetchMock);
     const { embedder: e, logger } = embedder();
-    const result = e.embed(['a']);
+    const result = e.embed(['a'], I);
     await vi.advanceTimersByTimeAsync(1000 + 500);
     expect(await result).toEqual([[7]]);
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -30,7 +32,7 @@ describe('GeminiEmbedder timeouts and retry', () => {
   it('throws a timeout ProviderError after two hangs and logs retry then failed', async () => {
     vi.stubGlobal('fetch', vi.fn(hang));
     const { embedder: e, logger } = embedder();
-    const result = e.embed(['a']).catch((error: unknown) => error);
+    const result = e.embed(['a'], I).catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(5000);
     const error = await result as ProviderError;
     expect(error).toBeInstanceOf(ProviderError);
@@ -53,7 +55,7 @@ describe('GeminiEmbedder timeouts and retry', () => {
     });
     vi.stubGlobal('fetch', fetchMock);
     const { embedder: e } = embedder(undefined, 1);
-    const result = e.embed(['a']);
+    const result = e.embed(['a'], I);
     await vi.advanceTimersByTimeAsync(1999);
     expect(firstCalls).toBe(1);
     // The only slot is free while the first call waits, so another caller gets it.
@@ -75,7 +77,7 @@ describe('GeminiEmbedder timeouts and retry', () => {
     const fetchMock = vi.fn(() => Promise.resolve(new Response('<html>', { status: 503 })));
     vi.stubGlobal('fetch', fetchMock);
     const { embedder: e } = embedder();
-    const result = e.embed(['a']).catch((error: unknown) => error);
+    const result = e.embed(['a'], I).catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(2000);
     expect(((await result) as ProviderError).message).toBe('Embedding provider request failed');
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -84,7 +86,7 @@ describe('GeminiEmbedder timeouts and retry', () => {
   it('reports rate limiting after a final 429', async () => {
     vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response('', { status: 429 }))));
     const { embedder: e } = embedder();
-    const result = e.embed(['a']).catch((error: unknown) => error);
+    const result = e.embed(['a'], I).catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(2000);
     expect(((await result) as ProviderError).message).toBe('Embedding provider rate limited the request');
   });
@@ -97,7 +99,7 @@ describe('GeminiEmbedder timeouts and retry', () => {
     const fetchMock = vi.fn(() => Promise.resolve(make()));
     vi.stubGlobal('fetch', fetchMock);
     const { embedder: e, logger } = embedder();
-    await expect(e.embed(['a'])).rejects.toBeInstanceOf(ProviderError);
+    await expect(e.embed(['a'], I)).rejects.toBeInstanceOf(ProviderError);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(logger.warn).toHaveBeenCalledTimes(1);
     expect(logger.warn.mock.calls[0][0]).toMatchObject({ attempt: 1, outcome: 'failed' });
@@ -107,7 +109,7 @@ describe('GeminiEmbedder timeouts and retry', () => {
     const fetchMock = vi.fn().mockRejectedValueOnce(new TypeError('fetch failed')).mockResolvedValueOnce(vector());
     vi.stubGlobal('fetch', fetchMock);
     const { embedder: e, logger } = embedder();
-    const result = e.embed(['a']);
+    const result = e.embed(['a'], I);
     await vi.advanceTimersByTimeAsync(500);
     await result;
     expect(logger.warn.mock.calls[0][0]).toMatchObject({ cause: 'network', outcome: 'retry' });
@@ -118,7 +120,7 @@ describe('GeminiEmbedder timeouts and retry', () => {
     vi.stubGlobal('fetch', fetchMock);
     const { embedder: e, logger } = embedder();
     const controller = new AbortController();
-    const result = e.embed(['a'], { signal: controller.signal }).catch((error: unknown) => error);
+    const result = e.embed(['a'], { signal: controller.signal, ...I }).catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(10);
     controller.abort(new Error('client gone'));
     expect(((await result) as Error).message).toBe('client gone');
@@ -131,7 +133,7 @@ describe('GeminiEmbedder timeouts and retry', () => {
     vi.stubGlobal('fetch', vi.fn(hang));
     const { embedder: e, logger } = embedder();
     const controller = new AbortController();
-    const result = e.embed(['a'], { signal: controller.signal }).catch((error: unknown) => error);
+    const result = e.embed(['a'], { signal: controller.signal, ...I }).catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(10);
     controller.abort(new Error('stop'));
     await result;
@@ -150,30 +152,11 @@ describe('GeminiEmbedder concurrency', () => {
       return vector();
     }));
     const { embedder: e } = embedder(undefined, 4);
-    const promise = e.embed(Array.from({ length: 20 }, (_, i) => `t${i}`));
+    const promise = e.embed(Array.from({ length: 20 }, (_, i) => `t${i}`), I);
     await vi.advanceTimersByTimeAsync(100);
     expect(await promise).toHaveLength(20);
     expect(peak).toBe(4);
     expect(inFlight).toBe(0);
-  });
-
-  it('gives a chat question the next free slot ahead of queued ingest chunks', async () => {
-    const started: string[] = [];
-    const releases: Array<() => void> = [];
-    vi.stubGlobal('fetch', vi.fn((_url: string, init: RequestInit) => {
-      started.push(JSON.parse(String(init.body)).content.parts[0].text);
-      return new Promise<Response>((resolve) => releases.push(() => resolve(vector())));
-    }));
-    const { embedder: e } = embedder(undefined, 2);
-    const bulk = e.embed(['b1', 'b2', 'b3', 'b4', 'b5']);
-    const chat = e.embed(['question'], { priority: 'interactive' });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(started).toEqual(['b1', 'b2']);
-    releases.shift()!();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(started[2]).toBe('question');
-    while (releases.length) { releases.shift()!(); await vi.advanceTimersByTimeAsync(0); }
-    await Promise.all([bulk, chat]);
   });
 
   it('fails the whole call fast: siblings abort, queued texts never call fetch, real error is reported', async () => {
@@ -186,7 +169,7 @@ describe('GeminiEmbedder concurrency', () => {
       return hang(_url, init);
     }));
     const { embedder: e } = embedder(undefined, 3);
-    const error = await e.embed(['t1', 't2', 't3', 't4', 't5', 't6']).catch((err: unknown) => err);
+    const error = await e.embed(['t1', 't2', 't3', 't4', 't5', 't6'], I).catch((err: unknown) => err);
     expect(error).toBeInstanceOf(ProviderError);
     expect((error as ProviderError).kind).toBe('failed');
     expect(calls).toEqual(['t1', 't2', 't3']);
@@ -194,7 +177,7 @@ describe('GeminiEmbedder concurrency', () => {
     const next = vi.fn(() => Promise.resolve(vector()));
     vi.stubGlobal('fetch', next);
     // all slots are free for the next document
-    expect(await e.embed(['x', 'y', 'z', 'w'])).toHaveLength(4);
+    expect(await e.embed(['x', 'y', 'z', 'w'], I)).toHaveLength(4);
   });
 });
 
@@ -202,7 +185,7 @@ describe('GeminiEmbedder guards', () => {
   it('reports whether a key is configured and refuses to call without one', async () => {
     const none = new GeminiEmbedder({ key: undefined });
     expect(none.configured).toBe(false);
-    await expect(none.embed(['a'])).rejects.toThrow('GEMINI_API_KEY not configured');
+    await expect(none.embed(['a'], I)).rejects.toThrow('GEMINI_API_KEY not configured');
     expect(new GeminiEmbedder({ key: 'k' }).configured).toBe(true);
   });
 
@@ -212,7 +195,7 @@ describe('GeminiEmbedder guards', () => {
     const { embedder: e, logger } = embedder();
     const controller = new AbortController();
     controller.abort(new Error('before start'));
-    await expect(e.embed(['a', 'b'], { signal: controller.signal })).rejects.toThrow('before start');
+    await expect(e.embed(['a', 'b'], { signal: controller.signal, ...I })).rejects.toThrow('before start');
     expect(fetchMock).not.toHaveBeenCalled();
     expect(logger.warn).not.toHaveBeenCalled();
   });
@@ -230,7 +213,7 @@ describe('GeminiEmbedder guards', () => {
       await new Promise((resolve) => setTimeout(resolve, text === 'first' ? 50 : 5));
       return vector(text === 'first' ? 1 : 2);
     }));
-    const promise = embedder().embedder.embed(['first', 'second']);
+    const promise = embedder().embedder.embed(['first', 'second'], I);
     await vi.advanceTimersByTimeAsync(100);
     expect(await promise).toEqual([[1], [2]]);
   });
@@ -238,7 +221,7 @@ describe('GeminiEmbedder guards', () => {
   it('sends the key only in the request URL and never in a thrown error or log', async () => {
     vi.stubGlobal('fetch', vi.fn(() => Promise.reject(new TypeError('fetch failed for https://x?key=secret-key'))));
     const { embedder: e, logger } = embedder();
-    const result = e.embed(['a']).catch((error: unknown) => error);
+    const result = e.embed(['a'], I).catch((error: unknown) => error);
     await vi.advanceTimersByTimeAsync(2000);
     const error = await result as ProviderError;
     expect(error.message).toBe('Embedding provider request failed');
@@ -251,7 +234,7 @@ describe('GeminiEmbedder guards', () => {
       return text === 'bad' ? Promise.resolve(new Response('{}', { status: 400 })) : hang(_url, init);
     }));
     const { embedder: e, logger } = embedder();
-    await expect(e.embed(['slow', 'bad'])).rejects.toBeInstanceOf(ProviderError);
+    await expect(e.embed(['slow', 'bad'], I)).rejects.toBeInstanceOf(ProviderError);
     expect(logger.warn).toHaveBeenCalledTimes(1);
     expect(logger.warn.mock.calls[0][0]).toMatchObject({ attempt: 1, outcome: 'failed', status: 400 });
   });
