@@ -11,7 +11,7 @@ const quote = (identifier: string) => `"${identifier.replaceAll('"', '""')}"`;
 const unitVector = (dimension = 0) => Array.from({ length: 1536 }, (_unused, index) => index === dimension ? 1 : 0);
 const point = (overrides: Partial<Point> = {}): Point => ({
   point_id: 'point-1', file_id: 'file-1', chunk_index: 0, content_hash: 'hash-1', text: 'integration text', embedding: unitVector(),
-  source_path: 'test/a.md', source_name: 'a.md', tag: null, content_size: 16, embedding_model: 'gemini-embedding-2', ...overrides,
+  source_path: 'test/a.md', source_name: 'a.md', content_size: 16, embedding_model: 'gemini-embedding-2', ...overrides,
 });
 
 suite('PostgreSQL pgvector repository', () => {
@@ -64,16 +64,26 @@ suite('PostgreSQL pgvector repository', () => {
     expect((await repo.documents())[0]).toMatchObject({ chunk_count: 1, source_path: 'test/a.md' });
   });
 
+  it('keeps the stored tag on a keep replace and leaves it alone when a replace fails', async () => {
+    await repo.replace([point({ point_id: 'tag-1' })], undefined, { tag: 'set', value: 'guide' });
+    expect(await repo.replace([point({ point_id: 'tag-2' })], undefined, { tag: 'keep', fallback: 'folder' })).toMatchObject({ tag: 'guide' });
+    await expect(repo.replace([
+      point({ point_id: 'dup' }),
+      point({ point_id: 'dup', chunk_index: 1 }),
+    ], undefined, { tag: 'set', value: 'other' })).rejects.toMatchObject({ code: 'REPOSITORY_ERROR' });
+    expect(await repo.getTag('file-1')).toBe('guide');
+  });
+
   it('stores dates, keeps them on re ingest, and filters search by an exact range', async () => {
     const day = (n: number) => `2026-03-${String(n).padStart(2, '0')}`;
     const doc = (id: string, dim: number, chunks = 1) => Array.from({ length: chunks }, (_unused, index) => point({ point_id: `${id}-${index}`, file_id: id, chunk_index: index, source_path: `dated/${id}.md`, text: `${id} chunk ${index}`, embedding: unitVector(dim + index) }));
-    expect(await repo.replace(doc('d-in-1', 10, 12), { date: 'set', value: day(10), kind: 'closed' })).toEqual({ event_date: day(10), date_kind: 'closed' });
+    expect(await repo.replace(doc('d-in-1', 10, 12), { date: 'set', value: day(10), kind: 'closed' })).toEqual({ event_date: day(10), date_kind: 'closed', tag: null });
     await repo.replace(doc('d-in-2', 30, 12), { date: 'set', value: day(31), kind: 'occurred' });
     await repo.replace(doc('d-before', 50), { date: 'set', value: '2026-02-28', kind: null });
     await repo.replace(doc('d-after', 60), { date: 'set', value: '2026-04-01', kind: null });
     await repo.replace(doc('d-undated', 70));
     // Re ingest without a date keeps it.
-    expect(await repo.replace(doc('d-in-1', 10, 12))).toEqual({ event_date: day(10), date_kind: 'closed' });
+    expect(await repo.replace(doc('d-in-1', 10, 12))).toEqual({ event_date: day(10), date_kind: 'closed', tag: null });
     const hits = await repo.search(unitVector(10), 20, { from: day(1), to: day(31) });
     expect(new Set(hits.map((hit) => hit.file_id))).toEqual(new Set(['d-in-1', 'd-in-2']));
     expect(hits).toHaveLength(20);

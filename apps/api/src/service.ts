@@ -42,7 +42,7 @@ import { PrioritySemaphore, type Priority } from './concurrency.js';
 import { QuotaWindow } from './quota.js';
 import { IngestStageError, toIngestFailure } from './ingest-failure.js';
 import { ProviderError, noopLogger, sleep, type ProviderLogger } from './provider.js';
-import type { DateUpdate, Point, Repository } from './repository.js';
+import type { DateUpdate, Point, Repository, TagUpdate } from './repository.js';
 
 /**
  * Turns the optional `event_date` / `date_kind` of a request into a write instruction.
@@ -582,9 +582,11 @@ export class RagService {
       // Validate the date before any embedding call or database work.
       const dateUpdate = dateUpdateFrom(request);
       const identity = await new FileIdentityResolver().resolve(request.source_path, request.source_name);
-      const tag = request.tag === undefined
-        ? deriveTag(identity.source_path)
-        : request.tag === null ? null : normalizeTag(request.tag);
+      // Omitted tag keeps the stored one; the path rule only seeds a brand new document.
+      const derived = deriveTag(identity.source_path);
+      const tagUpdate: TagUpdate = request.tag === undefined
+        ? { tag: 'keep', fallback: derived === null ? null : normalizeTag(derived) }
+        : { tag: 'set', value: request.tag === null ? null : normalizeTag(request.tag) };
       fileId = identity.file_id;
       const chunks = chunkText(request.content).chunks;
       total = chunks.length;
@@ -625,15 +627,14 @@ export class RagService {
         embedding: (stored.get(hashes[index]) ?? fresh.get(hashes[index]))!,
         source_path: identity.source_path,
         source_name: identity.source_name,
-        tag,
         content_size: Buffer.byteLength(request.content),
         embedding_model: this.embedder.model,
       })));
 
       stage = 'store';
-      const dates = (await this.repo.replace(points, dateUpdate)) ?? { event_date: null, date_kind: null };
+      const saved = await this.repo.replace(points, dateUpdate, tagUpdate);
       finish('ok');
-      return { ...identity, chunk_count: chunks.length, updated_at: new Date().toISOString(), tag, event_date: dates.event_date, date_kind: dates.date_kind, reused_chunks: reused };
+      return { ...identity, chunk_count: chunks.length, updated_at: new Date().toISOString(), tag: saved.tag, event_date: saved.event_date, date_kind: saved.date_kind, reused_chunks: reused };
     } catch (error) {
       // A cancellation is not a failure of any step; callers read it from their own signal.
       if (signal?.aborted && error === signal.reason) throw error;

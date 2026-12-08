@@ -1,4 +1,10 @@
 import { describe,expect,it } from 'vitest';
-import { MemoryRepository } from './repository.js';
-const point={point_id:'p',file_id:'f',chunk_index:0,content_hash:'h',text:'hello',embedding:[1,0],source_path:'docs/a.md',source_name:'a.md',tag:null,content_size:5,embedding_model:'m'};
+import { MemoryRepository,resolveTag } from './repository.js';
+const point={point_id:'p',file_id:'f',chunk_index:0,content_hash:'h',text:'hello',embedding:[1,0],source_path:'docs/a.md',source_name:'a.md',content_size:5,embedding_model:'m'};
 describe('memory repository',()=>{it('replaces, searches, tags and deletes documents',async()=>{const repo=new MemoryRepository();await repo.ready();await repo.replace([point]);expect((await repo.documents())[0].source_path).toBe('docs/a.md');expect((await repo.search([1,0],1))[0].similarity).toBe(1);expect(await repo.getTag('f')).toBeNull();await repo.tag('f','docs');expect(await repo.getTag('f')).toBe('docs');expect(await repo.delete('f')).toBe(1);expect(await repo.delete('f')).toBe(0);await expect(repo.tag('missing',null)).rejects.toThrow('No document found')})});
+
+describe('resolveTag',()=>{
+it('keeps a stored tag, including null, and falls back only for a new document',()=>{expect(resolveTag({tag:'a'},{tag:'keep',fallback:'b'})).toBe('a');expect(resolveTag({tag:null},{tag:'keep',fallback:'b'})).toBeNull();expect(resolveTag(undefined,{tag:'keep',fallback:'b'})).toBe('b');expect(resolveTag(undefined,{tag:'keep',fallback:null})).toBeNull()});
+it('sets or clears on an explicit update',()=>{expect(resolveTag({tag:'a'},{tag:'set',value:'c'})).toBe('c');expect(resolveTag({tag:'a'},{tag:'set',value:null})).toBeNull()})});
+describe('memory repository tags on replace',()=>{
+it('keeps the tag across replace, seeds new documents, and rejects empty points',async()=>{const repo=new MemoryRepository();expect(await repo.replace([point],undefined,{tag:'keep',fallback:'seed'})).toMatchObject({tag:'seed'});await repo.tag('f','mine');expect(await repo.replace([point],undefined,{tag:'keep',fallback:'seed'})).toMatchObject({tag:'mine'});expect((await repo.documents())[0].tag).toBe('mine');expect(await repo.replace([point],undefined,{tag:'set',value:null})).toMatchObject({tag:null});expect(await repo.getTag('f')).toBeNull();expect(await repo.getTag('none')).toBeUndefined();await expect(repo.replace([])).rejects.toThrow()})});

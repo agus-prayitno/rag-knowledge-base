@@ -14,14 +14,14 @@ const tagSchema = { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }]
 const nullableTextSchema = (maxLength: number) => ({ type: ['string', 'null'], maxLength }) as const;
 const ingestFileSchema = {
   type: 'object', additionalProperties: false, required: ['source_path', 'content'],
-  properties: { source_path: sourcePathSchema, source_name: { type: 'string', minLength: 1, maxLength: 255 }, content: { type: 'string', maxLength: 5_000_000 }, tag: tagSchema, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) },
+  properties: { source_path: sourcePathSchema, source_name: { type: 'string', minLength: 1, maxLength: 255 }, content: { type: 'string', maxLength: 5_000_000 }, tag: { ...tagSchema, description: 'Omit to keep the stored tag; null clears it' }, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) },
 } as const;
 
 const ingestBodySchema = { type: 'object', additionalProperties: false, required: ['files'], properties: { files: { type: 'array', minItems: 1, items: ingestFileSchema } } } as const;
 
 const toolDefinitions = {
   search_knowledge_base: { description: 'Search the knowledge base and return retrieved excerpts.', inputSchema: { type: 'object', additionalProperties: false, required: ['question'], properties: { question: { type: 'string', minLength: 1, maxLength: 20_000 }, top_k: { type: 'integer', minimum: 1, maximum: 20 }, date_from: nullableTextSchema(10), date_to: nullableTextSchema(10), today: nullableTextSchema(10), infer_range: { type: 'boolean' } } } },
-  ingest_document: { description: 'Ingest a Markdown or plain-text document.', inputSchema: ingestFileSchema },
+  ingest_document: { description: 'Ingest a Markdown or plain-text document. Omit tag to keep the stored tag; send null to clear it.', inputSchema: ingestFileSchema },
   set_document_tag: { description: 'Set or remove a document tag.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path', 'tag'], properties: { source_path: sourcePathSchema, tag: tagSchema } } },
   set_document_date: { description: 'Set or clear the closure or occurrence date of a document.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path', 'event_date'], properties: { source_path: sourcePathSchema, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) } } },
   delete_document: { description: 'Delete a document and all its chunks.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path'], properties: { source_path: sourcePathSchema } } },
