@@ -8,7 +8,7 @@ const state = vi.hoisted(() => ({
   appArgs: undefined as unknown[] | undefined,
 }));
 
-vi.mock('pg', () => ({ Pool: class { async end() {} } }));
+vi.mock('pg', () => ({ Pool: class { on() {} async end() {} } }));
 vi.mock('./repository.js', () => ({ PgRepository: class {} }));
 vi.mock('./service.js', () => ({
   GeminiEmbedder: class { dimensions = 1536; constructor(options: unknown) { state.embedderArgs = options; } },

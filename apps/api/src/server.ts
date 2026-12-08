@@ -149,6 +149,9 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     logger,
   });
   const pool = new Pool({ connectionString, ssl: env.DATABASE_SSL === 'false' ? false : { rejectUnauthorized: false } });
+  // An idle client that loses its connection emits 'error' on the pool; with no listener Node exits.
+  // Log the code only (messages can carry host details). The pool drops that client and reconnects on demand.
+  pool.on('error', (error: { code?: string }) => logger.warn({ code: error?.code }, 'pg_pool_idle_error'));
   const uiRoot = fileURLToPath(new URL('../../ui/dist/', import.meta.url));
   const app = buildApp(new RagService(new PgRepository(pool, embedder.dimensions), embedder, process.env.GEMINI_API_KEY, {
     firstTokenTimeoutMs: limits.firstTokenTimeoutMs,
