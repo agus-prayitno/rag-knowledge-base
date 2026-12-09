@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { fitSession, isFollowUp, sessionBytes, type ChatSession } from './index.js';
+import { DEFAULT_SESSION_IDLE_MINUTES, fitSession, isFollowUp, sessionBytes, type ChatSession } from './index.js';
 
 const turn = (question: string, answer = 'a') => ({ question, answer, source_paths: [] as string[] });
 
@@ -41,5 +41,13 @@ describe('session helpers', () => {
     expect(fitted.dropped).toBe(1);
     expect(fitted.droppedSummary).toBe(true);
     expect(fitSession({ summary: null, turns: [] }, 100, 20).session).toEqual({ summary: null, turns: [] });
+  });
+});
+
+describe('idle limit default (spec 0007, AC-11)', () => {
+  it('is 24 hours in minutes, inside the range the server accepts', () => {
+    expect(DEFAULT_SESSION_IDLE_MINUTES).toBe(1440);
+    expect(DEFAULT_SESSION_IDLE_MINUTES).toBeGreaterThanOrEqual(5);
+    expect(DEFAULT_SESSION_IDLE_MINUTES).toBeLessThanOrEqual(43200);
   });
 });

@@ -1,11 +1,15 @@
 import { Fragment, useState, useRef, useEffect, type ReactNode } from 'react';
 import { readSse } from './sse.js';
 import {
+  EMPTY_SESSION, applyLoadCleanup, browserStorage, clearConversation, formatIdle, loadChat, saveConversation, saveDraft,
+  type ChatMessage, type ChatNotice, type ChatSource,
+} from './chat-store.js';
+import {
   Send, Loader2, FileText, MessageSquare, Trash2, FilePlus2, BookOpen, Sparkles,
   Tag, Search, X, FolderOpen, AlertTriangle, CalendarDays, RotateCcw,
 } from 'lucide-react';
 import {
-  DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, MAX_TURN_ANSWER_CHARS, MAX_TURN_QUESTION_CHARS, MAX_TURN_SOURCE_PATHS,
+  DEFAULT_SESSION_IDLE_MINUTES, DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, MAX_TURN_ANSWER_CHARS, MAX_TURN_QUESTION_CHARS, MAX_TURN_SOURCE_PATHS,
   describeRange, fitSession, formatDateLabel, isFollowUp,
   type ChatSession, type DateKind, type PublicConfig, type QuestionRange,
 } from '@rag/domain';
@@ -19,16 +23,6 @@ interface DocumentRow {
   tag: string | null;
   event_date: string | null;
   date_kind: DateKind | null;
-}
-
-interface ChatSource {
-  file_id: string;
-  source_path?: string;
-  chunk_index: number;
-  similarity: number;
-  snippet: string;
-  event_date?: string | null;
-  date_kind?: DateKind | null;
 }
 
 type KindChoice = '' | DateKind;
@@ -67,32 +61,6 @@ function uploadStatusText(row: UploadRow, now: number): string {
     case 'saved': return `Saved (${row.chunks} chunks)`;
     case 'failed': return `Failed: ${row.message}`;
   }
-}
-
-interface ChatNotice {
-  code: string;
-  message: string;
-  reason?: string;
-}
-
-interface ChatMessage {
-  id?: string;
-  role: 'user' | 'assistant';
-  text: string;
-  sources?: ChatSource[];
-  /** Every notice for this answer, in the order it arrived. */
-  notices: ChatNotice[];
-  /** On an answer: the text the server actually searched with. */
-  searchQuestion?: string;
-  /** On a question: quiet dividers shown above it (summarized, dropped). */
-  notes?: string[];
-  range?: string;
-  /** The range the server read from the question, kept so older answers keep their note. */
-  questionRange?: QuestionRange;
-  /** On an answer: the question it replies to, so "Search all dates" can ask it again. */
-  question?: string;
-  /** On a question: it was sent with no date range at all. */
-  allDates?: boolean;
 }
 
 /** The browser's local calendar date as `YYYY-MM-DD`; "last month" means your month, not the server's. */
@@ -135,9 +103,11 @@ const ERROR_TITLES: Record<string, string> = {
   SESSION_NOT_SUMMARIZED: 'Earlier messages not summarized',
 };
 
-const EMPTY_SESSION: ChatSession = { summary: null, turns: [] };
 const SUMMARIZED_NOTE = 'Earlier messages summarized to keep this conversation small.';
 const DROPPED_NOTE = 'Oldest messages dropped from memory to stay under the size limit.';
+const expiredLoadLine = () => `Your previous conversation expired after ${formatIdle(DEFAULT_SESSION_IDLE_MINUTES)} with no activity.`;
+const expiredSendNote = (minutes: number) => `Your previous conversation expired after ${formatIdle(minutes)} with no activity, so this question starts fresh.`;
+const DRAFT_SAVE_MS = 500;
 
 async function callApi<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${API_BASE}/${path}`, { ...init, headers: { 'Content-Type': 'application/json', ...init?.headers } });
@@ -330,8 +300,10 @@ function ChatNoticeBanner({ notice }: { notice: ChatNotice }) {
 
 export default function App() {
   const [documents, setDocuments] = useState<DocumentRow[]>([]);
-  const [messages, setMessages] = useState<ChatMessage[]>([]);
-  const [question, setQuestion] = useState('');
+  // One read of the saved copy seeds the whole conversation; `loadChat` never writes, so a StrictMode double call is harmless.
+  const [initial] = useState(() => loadChat(browserStorage(), Date.now(), DEFAULT_SESSION_IDLE_MINUTES * 60000));
+  const [messages, setMessages] = useState<ChatMessage[]>(initial.messages);
+  const [question, setQuestion] = useState(initial.draft);
   const [chatLoading, setChatLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [health, setHealth] = useState<{ embeddingConfigured: boolean } | null>(null);
@@ -350,11 +322,25 @@ export default function App() {
   const [savingDate, setSavingDate] = useState(false);
   const [uploadDate, setUploadDate] = useState('');
   const [uploadKind, setUploadKind] = useState<KindChoice>('');
-  const [rangeFrom, setRangeFrom] = useState('');
-  const [rangeTo, setRangeTo] = useState('');
+  const [rangeFrom, setRangeFrom] = useState(initial.rangeFrom);
+  const [rangeTo, setRangeTo] = useState(initial.rangeTo);
   const rangeInvalid = Boolean(rangeFrom && rangeTo && rangeFrom > rangeTo);
-  const [session, setSession] = useState<ChatSession>(EMPTY_SESSION);
-  const [sessionCaps, setSessionCaps] = useState({ maxBytes: DEFAULT_SESSION_MAX_BYTES, maxTurns: DEFAULT_SESSION_MAX_TURNS });
+  const [sessionCaps, setSessionCaps] = useState({ maxBytes: DEFAULT_SESSION_MAX_BYTES, maxTurns: DEFAULT_SESSION_MAX_TURNS, idleMinutes: DEFAULT_SESSION_IDLE_MINUTES });
+  const [expiredNotice, setExpiredNotice] = useState(initial.expired);
+  // The memory lives in a ref (nothing renders it). The messages mirror their ref into state. Every change goes through the helpers below, so a stream end can save what it just produced before React renders it.
+  const messagesRef = useRef(initial.messages);
+  const sessionRef = useRef(initial.session);
+  const applyMessages = (next: (current: ChatMessage[]) => ChatMessage[]) => { messagesRef.current = next(messagesRef.current); setMessages(messagesRef.current); };
+  const applySession = (next: (current: ChatSession) => ChatSession) => { sessionRef.current = next(sessionRef.current); };
+  // Last send or stream end, in memory. Typing never moves it.
+  const activeAtRef = useRef<number | null>(initial.activeAt);
+  const cleanedRef = useRef(false);
+  // True from `pagehide` until the page is shown again. The browser cancels a running request while the page is left, which would otherwise look like a failed stream and get saved.
+  const leavingRef = useRef(false);
+  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const savedDraftRef = useRef({ draft: initial.draft, rangeFrom: initial.rangeFrom, rangeTo: initial.rangeTo });
+  const draftValuesRef = useRef(savedDraftRef.current);
+  draftValuesRef.current = { draft: question, rangeFrom, rangeTo };
   const chatEndRef = useRef<HTMLDivElement>(null);
   const questionRef = useRef<HTMLInputElement>(null);
   // Reset bumps the epoch; a stream applies changes only while its own epoch is still current.
@@ -379,7 +365,10 @@ export default function App() {
     callApi<PublicConfig>('config')
       .then((config) => {
         setJiraBaseUrl(config.jiraBaseUrl ?? null);
-        if (config.chatSession) setSessionCaps({ maxBytes: config.chatSession.maxBytes, maxTurns: config.chatSession.maxTurns });
+        if (config.chatSession) {
+          const idle = config.chatSession.idleMinutes;
+          setSessionCaps({ maxBytes: config.chatSession.maxBytes, maxTurns: config.chatSession.maxTurns, idleMinutes: typeof idle === 'number' && Number.isFinite(idle) && idle > 0 ? idle : DEFAULT_SESSION_IDLE_MINUTES });
+        }
       })
       .catch(() => setJiraBaseUrl(null));
   }, []);
@@ -387,6 +376,40 @@ export default function App() {
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
   }, [messages, chatLoading]);
+
+  // Tidy the saved copy once (an expired conversation, a damaged key). A ref guards StrictMode's second effect run.
+  useEffect(() => {
+    if (cleanedRef.current) return;
+    cleanedRef.current = true;
+    applyLoadCleanup(browserStorage(), initial);
+  }, [initial]);
+
+  const cancelDraftSave = () => { if (draftTimerRef.current !== null) { clearTimeout(draftTimerRef.current); draftTimerRef.current = null; } };
+  const flushDraft = () => {
+    cancelDraftSave();
+    const values = draftValuesRef.current;
+    const saved = savedDraftRef.current;
+    if (values.draft === saved.draft && values.rangeFrom === saved.rangeFrom && values.rangeTo === saved.rangeTo) return;
+    saveDraft(browserStorage(), Date.now(), values);
+    savedDraftRef.current = values;
+  };
+
+  // The unsent question and the From / To fields are saved 500 ms after the last change, or at once when the page is hidden.
+  useEffect(() => {
+    const saved = savedDraftRef.current;
+    if (question === saved.draft && rangeFrom === saved.rangeFrom && rangeTo === saved.rangeTo) return;
+    const id = setTimeout(() => { draftTimerRef.current = null; flushDraft(); }, DRAFT_SAVE_MS);
+    draftTimerRef.current = id;
+    return () => { clearTimeout(id); if (draftTimerRef.current === id) draftTimerRef.current = null; };
+  }, [question, rangeFrom, rangeTo]);
+
+  useEffect(() => {
+    const onHide = () => { leavingRef.current = true; flushDraft(); };
+    const onShow = () => { leavingRef.current = false; };
+    window.addEventListener('pagehide', onHide);
+    window.addEventListener('pageshow', onShow);
+    return () => { window.removeEventListener('pagehide', onHide); window.removeEventListener('pageshow', onShow); };
+  }, []);
 
   const tagCounts = new Map<string, number>();
   for (const doc of documents) {
@@ -545,9 +568,17 @@ export default function App() {
     epochRef.current += 1;
     abortRef.current?.abort();
     abortRef.current = null;
-    setMessages([]);
-    setSession(EMPTY_SESSION);
+    applyMessages(() => []);
+    applySession(() => EMPTY_SESSION);
     setQuestion('');
+    setExpiredNotice(false);
+    // The saved copy loses the messages, memory and draft but keeps From / To, like the screen.
+    cancelDraftSave();
+    const storage = browserStorage();
+    const now = Date.now();
+    clearConversation(storage, now);
+    saveDraft(storage, now, { draft: '', rangeFrom, rangeTo });
+    savedDraftRef.current = { draft: '', rangeFrom, rangeTo };
     setChatLoading(false);
     setError(null);
     questionRef.current?.focus();
@@ -564,19 +595,31 @@ export default function App() {
     const assistantId = `assistant-${stamp}`;
     const userId = `user-${stamp}`;
     // Keep memory inside the caps before sending; the fitted copy replaces the stored one, so a drop happens once.
-    const fitted = fitSession(session, sessionCaps.maxBytes, sessionCaps.maxTurns);
+    // A conversation idle past the limit starts fresh, as a first question, without touching From / To or the question being sent.
+    const now = Date.now();
+    const expired = messagesRef.current.length > 0 && activeAtRef.current !== null && now - activeAtRef.current > sessionCaps.idleMinutes * 60000;
+    const fitted = fitSession(expired ? EMPTY_SESSION : sessionRef.current, sessionCaps.maxBytes, sessionCaps.maxTurns);
     const sent = fitted.session;
-    if (fitted.dropped > 0 || fitted.droppedSummary) setSession(sent);
-    const notes = fitted.dropped > 0 || fitted.droppedSummary ? [DROPPED_NOTE] : undefined;
+    if (expired || fitted.dropped > 0 || fitted.droppedSummary) applySession(() => sent);
+    const notes = expired ? [expiredSendNote(sessionCaps.idleMinutes)] : fitted.dropped > 0 || fitted.droppedSummary ? [DROPPED_NOTE] : undefined;
+    activeAtRef.current = now;
+    setExpiredNotice(false);
     const epoch = epochRef.current;
     const live = () => epochRef.current === epoch;
     const controller = new AbortController();
     abortRef.current = controller;
-    if (!allDates) setQuestion('');
-    setMessages((m) => [...m, { id: userId, role: 'user', text: q, notices: [], ...(notes ? { notes } : {}), ...(allDates ? { allDates: true } : {}), ...(hasRange ? { range: describeRange(range) } : {}) }, { id: assistantId, role: 'assistant', text: '', notices: [], question: q }]);
+    if (!allDates) {
+      // The box is cleared, so save the empty draft now; an older timer must never write the sent text back.
+      setQuestion('');
+      cancelDraftSave();
+      saveDraft(browserStorage(), now, { draft: '', rangeFrom, rangeTo });
+      savedDraftRef.current = { draft: '', rangeFrom, rangeTo };
+    }
+    const pair: ChatMessage[] = [{ id: userId, role: 'user' as const, text: q, notices: [], ...(notes ? { notes } : {}), ...(allDates ? { allDates: true } : {}), ...(hasRange ? { range: describeRange(range) } : {}) }, { id: assistantId, role: 'assistant' as const, text: '', notices: [], question: q }];
+    applyMessages((m) => expired ? pair : [...m, ...pair]);
     setChatLoading(true);
-    const update = (change: Partial<ChatMessage>) => { if (live()) setMessages((m) => m.map((x) => x.id === assistantId ? { ...x, ...change } : x)); };
-    const addNotice = (notice: ChatNotice) => { if (live()) setMessages((m) => m.map((x) => x.id === assistantId ? { ...x, notices: [...x.notices, notice] } : x)); };
+    const update = (change: Partial<ChatMessage>) => { if (live()) applyMessages((m) => m.map((x) => x.id === assistantId ? { ...x, ...change } : x)); };
+    const addNotice = (notice: ChatNotice) => { if (live()) applyMessages((m) => m.map((x) => x.id === assistantId ? { ...x, notices: [...x.notices, notice] } : x)); };
     let answer = ''; let searchQuestion = q; let sourcePaths: string[] = [];
     try {
       const body = { question: q, today: localToday(), ...(isFollowUp(sent) ? { session: sent } : {}), ...(allDates ? { infer_range: false } : { ...(rangeFrom ? { date_from: rangeFrom } : {}), ...(rangeTo ? { date_to: rangeTo } : {}) }) };
@@ -590,12 +633,12 @@ export default function App() {
           update({ searchQuestion: data.search_question });
           if (typeof data.summary === 'string') {
             const folded = Number(data.folded_turns) || 0;
-            setSession((s) => ({ summary: data.summary, turns: s.turns.slice(folded) }));
-            setMessages((m) => m.map((x) => x.id === userId ? { ...x, notes: [...(x.notes ?? []), SUMMARIZED_NOTE] } : x));
+            applySession((s) => ({ summary: data.summary, turns: s.turns.slice(folded) }));
+            applyMessages((m) => m.map((x) => x.id === userId ? { ...x, notes: [...(x.notes ?? []), SUMMARIZED_NOTE] } : x));
           }
         }
         if (kind === 'sources') { sourcePaths = [...new Set((data.sources as ChatSource[]).map((x) => x.source_path).filter((x): x is string => Boolean(x)))].slice(0, MAX_TURN_SOURCE_PATHS); update({ sources: data.sources, ...(data.question_range ? { questionRange: data.question_range } : {}) }); }
-        if (kind === 'token') { answer += data.text; setMessages((m) => m.map((x) => x.id === assistantId ? { ...x, text: x.text + data.text } : x)); }
+        if (kind === 'token') { answer += data.text; applyMessages((m) => m.map((x) => x.id === assistantId ? { ...x, text: x.text + data.text } : x)); }
         if (kind === 'notice') addNotice(data);
         if (kind === 'done') completed = true;
         if (kind === 'error') { const error = Object.assign(new Error(data.message), { code: data.code }); throw error; }
@@ -604,12 +647,12 @@ export default function App() {
       if (!completed) throw new Error('Chat stream ended before completion.');
       // Only a finished answer (fallback included) joins memory.
       const turn = { question: searchQuestion.slice(0, MAX_TURN_QUESTION_CHARS), answer: answer.slice(0, MAX_TURN_ANSWER_CHARS), source_paths: sourcePaths };
-      setSession((s) => ({ ...s, turns: [...s.turns, turn] }));
+      applySession((s) => ({ ...s, turns: [...s.turns, turn] }));
       setError(null);
     } catch (err) {
       if (!live()) return; // a Reset stopped this stream; its AbortError is not an error
       const e = err as Error & { code?: string };
-      setMessages((m) => m.map((message) => message.id === assistantId ? {
+      applyMessages((m) => m.map((message) => message.id === assistantId ? {
         ...message,
         text: message.text || 'Sorry, I could not answer that right now. Please try again in a moment — if the problem persists, the service may be temporarily unavailable.',
         notices: [...message.notices, {
@@ -619,7 +662,17 @@ export default function App() {
         }],
       } : message));
     } finally {
-      if (live()) { setChatLoading(false); if (abortRef.current === controller) abortRef.current = null; }
+      if (live()) {
+        setChatLoading(false);
+        if (abortRef.current === controller) abortRef.current = null;
+        // Only a stream that ended (done, error, or lost connection) is saved; a reload mid answer keeps the conversation as it was before.
+        // A request cancelled because the page is being left is not an ending, so it saves nothing.
+        if (!leavingRef.current) {
+          const endedAt = Date.now();
+          activeAtRef.current = endedAt;
+          saveConversation(browserStorage(), endedAt, { messages: messagesRef.current, session: sessionRef.current, activeAt: endedAt });
+        }
+      }
     }
   };
 
@@ -826,6 +879,7 @@ export default function App() {
                   Ingest some documents, then ask a question. Answers are grounded in the most
                   similar chunks of your indexed files.
                 </p>
+                {expiredNotice && <p role="note" className="field-note">{expiredLoadLine()}</p>}
               </div>
             )}
             {messages.map((m, i) => (

@@ -2,7 +2,7 @@ import Fastify from 'fastify';
 import staticPlugin from '@fastify/static';
 import pressure from '@fastify/under-pressure';
 import {
-  DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, MAX_SUMMARY_CHARS, MAX_TURN_ANSWER_CHARS, MAX_TURN_QUESTION_CHARS, MAX_TURN_SOURCE_PATHS,
+  DEFAULT_SESSION_IDLE_MINUTES, DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, MAX_SUMMARY_CHARS, MAX_TURN_ANSWER_CHARS, MAX_TURN_QUESTION_CHARS, MAX_TURN_SOURCE_PATHS,
   parseDateRange, parseEventDate, sessionBytes, toErrorEnvelope, validationError, type ChatSession, type IngestSseEvent, type PublicConfig,
 } from '@rag/domain';
 import { IngestStageError, toIngestFailure } from './ingest-failure.js';
@@ -106,7 +106,7 @@ export function jiraBaseUrlFromEnv(env: NodeJS.ProcessEnv): string | null {
 }
 
 /** The hard caps on the session a chat request may carry. The browser reads the same values from `/api/rag/config`. */
-export interface ChatSessionLimits { maxBytes: number; maxTurns: number }
+export interface ChatSessionLimits { maxBytes: number; maxTurns: number; idleMinutes: number }
 
 const sessionSchema = (limits: ChatSessionLimits) => ({
   type: 'object', additionalProperties: false, required: ['turns'],
@@ -119,7 +119,7 @@ const sessionSchema = (limits: ChatSessionLimits) => ({
   },
 }) as const;
 
-export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.ProcessEnv = process.env, sessionLimits: ChatSessionLimits = { maxBytes: DEFAULT_SESSION_MAX_BYTES, maxTurns: DEFAULT_SESSION_MAX_TURNS }) {
+export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.ProcessEnv = process.env, sessionLimits: ChatSessionLimits = { maxBytes: DEFAULT_SESSION_MAX_BYTES, maxTurns: DEFAULT_SESSION_MAX_TURNS, idleMinutes: DEFAULT_SESSION_IDLE_MINUTES }) {
   const app = Fastify({ logger: true, bodyLimit: 5_100_000 });
   if (staticRoot) { app.register(staticPlugin, { root: staticRoot, wildcard: false }); app.get<{ Params: { '*': string } }>('/assets/*', async (request, reply) => reply.sendFile(`assets/${request.params['*']}`)); }
   app.register(pressure, { healthCheck: async () => { await service.documents(); return true; }, healthCheckInterval: 5_000, exposeStatusRoute: '/ready' });
@@ -127,7 +127,7 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
   // Liveness intentionally does not depend on PostgreSQL or Gemini.
   app.get('/health', { config: { pressureHandler: () => null } }, async () => ({ status: 'ok' }));
   app.get('/api/rag/health', async () => ({ status: 'ok', embeddingConfigured: Boolean(process.env.GEMINI_API_KEY) }));
-  app.get('/api/rag/config', async (): Promise<PublicConfig> => ({ jiraBaseUrl: jiraBaseUrlFromEnv(env), chatSession: { maxBytes: sessionLimits.maxBytes, maxTurns: sessionLimits.maxTurns } }));
+  app.get('/api/rag/config', async (): Promise<PublicConfig> => ({ jiraBaseUrl: jiraBaseUrlFromEnv(env), chatSession: { maxBytes: sessionLimits.maxBytes, maxTurns: sessionLimits.maxTurns, idleMinutes: sessionLimits.idleMinutes } }));
   app.get('/api/rag/documents', async () => ({ documents: await service.documents() }));
   app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest', { schema: { body: ingestBodySchema } }, async (request, reply) => { const watch = watchDisconnect(reply.raw); try { const result = await service.batch(request.body.files as Parameters<RagService['batch']>[0], watch.signal); reply.code(result.has_failures ? 207 : 200); return result; } finally { watch.dispose(); } });
   app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest/stream', { schema: { body: ingestBodySchema } }, async (request, reply) => {

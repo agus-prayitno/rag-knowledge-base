@@ -104,16 +104,16 @@ describe('startServer APP_TIMEZONE', () => {
 
 describe('startServer chat session settings (AC-13, AC-14)', () => {
   it('passes the aux deadline and summary threshold to the service and the caps to the app', async () => {
-    await startServer({ ...base, GEMINI_AUX_TIMEOUT_MS: '4000', CHAT_SESSION_SUMMARY_BYTES: '4096', CHAT_SESSION_MAX_BYTES: '9000', CHAT_SESSION_MAX_TURNS: '7' });
+    await startServer({ ...base, GEMINI_AUX_TIMEOUT_MS: '4000', CHAT_SESSION_SUMMARY_BYTES: '4096', CHAT_SESSION_MAX_BYTES: '9000', CHAT_SESSION_MAX_TURNS: '7', CHAT_SESSION_IDLE_MINUTES: '90' });
     expect(state.serviceArgs?.[3]).toMatchObject({ auxTimeoutMs: 4000, sessionSummaryBytes: 4096 });
-    expect(state.appArgs?.[3]).toEqual({ maxBytes: 9000, maxTurns: 7 });
+    expect(state.appArgs?.[3]).toEqual({ maxBytes: 9000, maxTurns: 7, idleMinutes: 90 });
     expect(state.warn).toEqual([]);
   });
 
   it('uses defaults and logs one warning per bad session variable', async () => {
     await startServer({ ...base, GEMINI_AUX_TIMEOUT_MS: '5', CHAT_SESSION_MAX_TURNS: 'many' });
     expect(state.serviceArgs?.[3]).toMatchObject({ auxTimeoutMs: 8000, sessionSummaryBytes: 16384 });
-    expect(state.appArgs?.[3]).toEqual({ maxBytes: 65536, maxTurns: 20 });
+    expect(state.appArgs?.[3]).toEqual({ maxBytes: 65536, maxTurns: 20, idleMinutes: 1440 });
     expect(state.warn.map(([, message]) => message).join('\n')).toMatch(/GEMINI_AUX_TIMEOUT_MS[\s\S]*CHAT_SESSION_MAX_TURNS/);
     expect(state.warn).toHaveLength(2);
   });

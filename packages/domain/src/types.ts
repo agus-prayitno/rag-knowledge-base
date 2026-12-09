@@ -29,7 +29,7 @@ export type IngestSseEvent =
   | { event:'done'; data:BatchSummary<IngestFileResult> }
   | { event:'error'; data:{ code:RagErrorCode; message:string } };
 export interface SseEvent { event:'sources'|'session'|'token'|'notice'|'error'|'done'; data: Record<string, unknown> }
-export interface PublicConfig { jiraBaseUrl: string | null; chatSession: { maxBytes: number; maxTurns: number } }
+export interface PublicConfig { jiraBaseUrl: string | null; chatSession: { maxBytes: number; maxTurns: number; idleMinutes: number } }
 export const DEFAULT_CHUNK_SIZE=1000, DEFAULT_CHUNK_OVERLAP=200, DEFAULT_TOP_K=5, TAG_PATTERN=/^[a-z0-9][a-z0-9._-]{0,63}$/;
 export function deriveTag(path:string):string|null { const first=path.split('/')[0]; return first && !first.includes('.') ? first.toLowerCase() : null }
 export function normalizeTag(raw:string):string|null { const tag=raw.trim().toLowerCase().replace(/\s+/g,'-').slice(0,64); return tag || null }

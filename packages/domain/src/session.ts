@@ -13,6 +13,8 @@ export const MAX_REWRITE_CHARS = 2000;
 export const DEFAULT_SESSION_SUMMARY_BYTES = 16384;
 export const DEFAULT_SESSION_MAX_BYTES = 65536;
 export const DEFAULT_SESSION_MAX_TURNS = 20;
+/** Minutes with no question or finished answer before the browser drops its saved conversation (24 hours). */
+export const DEFAULT_SESSION_IDLE_MINUTES = 1440;
 
 const encoder = new TextEncoder();
 

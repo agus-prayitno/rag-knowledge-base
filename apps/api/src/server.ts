@@ -1,5 +1,5 @@
 import { fileURLToPath } from 'node:url';
-import { DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, DEFAULT_SESSION_SUMMARY_BYTES } from '@rag/domain';
+import { DEFAULT_SESSION_IDLE_MINUTES, DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, DEFAULT_SESSION_SUMMARY_BYTES } from '@rag/domain';
 import { Pool } from 'pg';
 import { buildApp } from './app.js';
 import { PgRepository } from './repository.js';
@@ -68,12 +68,13 @@ export function providerLimitsFromEnv(env: NodeJS.ProcessEnv): { limits: Provide
   return { limits, warnings };
 }
 
-export interface ChatSessionSettings { summaryBytes: number; maxBytes: number; maxTurns: number }
+export interface ChatSessionSettings { summaryBytes: number; maxBytes: number; maxTurns: number; idleMinutes: number }
 
 const sessionSettings = [
   { key: 'summaryBytes', variable: 'CHAT_SESSION_SUMMARY_BYTES', fallback: DEFAULT_SESSION_SUMMARY_BYTES, min: 2048, max: 262144 },
   { key: 'maxBytes', variable: 'CHAT_SESSION_MAX_BYTES', fallback: DEFAULT_SESSION_MAX_BYTES, min: 4096, max: 1048576 },
   { key: 'maxTurns', variable: 'CHAT_SESSION_MAX_TURNS', fallback: DEFAULT_SESSION_MAX_TURNS, min: 3, max: 100 },
+  { key: 'idleMinutes', variable: 'CHAT_SESSION_IDLE_MINUTES', fallback: DEFAULT_SESSION_IDLE_MINUTES, min: 5, max: 43200 },
 ] as const;
 
 /** Reads the chat session limits once. A bad value uses its default; a max below the summary threshold resets both byte settings. */
@@ -160,7 +161,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     sessionSummaryBytes: session.summaryBytes,
     logger,
     today: () => todayInZone(timeZone),
-  }), uiRoot, env, { maxBytes: session.maxBytes, maxTurns: session.maxTurns }) as unknown as ClosableApp;
+  }), uiRoot, env, { maxBytes: session.maxBytes, maxTurns: session.maxTurns, idleMinutes: session.idleMinutes }) as unknown as ClosableApp;
   logger.bind(app.log);
   for (const warning of warnings) logger.warn({}, warning);
   app.addHook('onClose', async () => pool.end());

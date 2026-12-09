@@ -23,7 +23,7 @@ main h2 { margin:0; font-size:.875rem; font-weight:600; }
 main section>div>div[class*="border-b"], main>section:nth-child(2)>div:last-child { border-bottom:1px solid #f5f5f4; }
 main section>div>div[class*="px-5"], main>section>div:first-child>div { padding:1rem 1.25rem; }
 
-.flex { display:flex; } .flex-wrap { flex-wrap:wrap; } .items-center { align-items:center; } .justify-center { justify-content:center; }
+.flex { display:flex; } .flex-col { flex-direction:column; } .flex-wrap { flex-wrap:wrap; } .items-center { align-items:center; } .justify-center { justify-content:center; }
 .justify-start { justify-content:flex-start; } .justify-end { justify-content:flex-end; } .gap-2 { gap:.5rem; }
 .gap-1\.5 { gap:.375rem; } .gap-3 { gap:.75rem; } .ml-auto { margin-left:auto; } .flex-1 { flex:1; min-width:0; }
 .text-xs { font-size:.75rem; } .text-sm { font-size:.875rem; } .font-medium { font-weight:500; }
