@@ -95,7 +95,7 @@ describe('ingest vector reuse', () => {
     const spy: Repository = Object.assign(Object.create(repo), {
       findEmbeddings: async (hashes: string[], model: string) => { sizes.push(hashes.length); return repo.findEmbeddings(hashes, model); },
     });
-    const content = Array.from({ length: 1100 }, (_unused, index) => `paragraph number ${index} `.repeat(60)).join('\n\n');
+    const content = Array.from({ length: 700 }, (_unused, index) => `paragraph number ${index} `.repeat(60)).join('\n\n');
     const result = await new RagService(spy, new FakeEmbedder(8)).ingest(note(content));
     expect(result.chunk_count).toBeGreaterThan(500);
     expect(sizes.length).toBeGreaterThan(1);

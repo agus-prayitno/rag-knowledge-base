@@ -4,6 +4,7 @@ metadata:
   name: rag-app
   annotations:
     nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-body-size: "9m"
 spec:
   ingressClassName: nginx
   tls:

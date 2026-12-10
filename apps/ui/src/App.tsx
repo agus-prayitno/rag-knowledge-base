@@ -10,7 +10,8 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_SESSION_IDLE_MINUTES, DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, MAX_TURN_ANSWER_CHARS, MAX_TURN_QUESTION_CHARS, MAX_TURN_SOURCE_PATHS,
-  describeRange, fitSession, formatDateLabel, isFollowUp,
+  INGEST_MAX_CHUNKS_PER_FILE, INGEST_MAX_FILE_BYTES,
+  chunkText, describeLimitViolation, describeRange, fileBytesViolation, fileChunksViolation, fitSession, formatDateLabel, isFollowUp, planIngestGroups, utf8ByteLength,
   type ChatSession, type DateKind, type PublicConfig, type QuestionRange,
 } from '@rag/domain';
 
@@ -98,6 +99,7 @@ const ERROR_TITLES: Record<string, string> = {
   DIMENSION_MISMATCH: 'Index needs rebuilding',
   REPOSITORY_ERROR: 'Database error',
   UNSUPPORTED_MEDIA_TYPE: 'Unsupported file type',
+  LIMIT_EXCEEDED: 'Too large',
   INTERNAL_ERROR: 'Something went wrong',
   FOLLOW_UP_NOT_REWRITTEN: 'Follow up not rewritten',
   SESSION_NOT_SUMMARIZED: 'Earlier messages not summarized',
@@ -456,55 +458,93 @@ export default function App() {
     setUploadRows(picked.map((file) => ({ name: file.name, status: 'waiting', chunksTotal: 0, chunksReady: 0, chunksReused: 0 })));
     const controller = new AbortController();
     ingestAbortRef.current = controller;
-    // `current` is the row the server is working on (set by `file_start`); every other event belongs to it.
+    // `current` is the global row the server is working on (set by `file_start`); every other event belongs to it.
     let current = -1;
-    let finished = false;
     const change = (index: number, patch: Partial<UploadRow>) => setUploadRows((rows) => rows.map((row, i) => i === index ? { ...row, ...patch } : row));
     const update = (index: number, next: (row: UploadRow) => Partial<UploadRow>) => setUploadRows((rows) => rows.map((row, i) => i === index ? { ...row, ...next(row) } : row));
-    const announce = (text: string) => setUploadNotice(text);
+    let lastLine = '';
+    const announce = (text: string) => { lastLine = text; setUploadNotice(text); };
+    // The final result of each row of this run, for the end summary (React state cannot be read inside the loop).
+    const outcome: ('saved' | 'failed' | undefined)[] = picked.map(() => undefined);
+    const settle = (index: number, result: 'saved' | 'failed') => { outcome[index] = result; };
+    // Rows with no result yet become Failed; used for a whole request failure and for unexpected errors.
+    const failRows = (indices: number[], message: string, retryable: boolean) => {
+      const open = indices.filter((index) => outcome[index] === undefined);
+      open.forEach((index) => settle(index, 'failed'));
+      setUploadRows((rows) => rows.map((row, i) => open.includes(i) ? { ...row, status: 'failed', message, retryable } : row));
+    };
     try {
-      const requests = [];
-      for (const file of picked) {
+      // Check every file before sending: size and chunk count, measured on the decoded text like the server does.
+      const sendable: { index: number; bytes: number; request: Record<string, unknown> }[] = [];
+      const checkLines: string[] = [];
+      for (const [index, file] of picked.entries()) {
         const content = await file.text();
-        // An empty date sends neither field, so re uploads keep their stored dates.
-        requests.push({
-          content, source_path: file.name, source_name: file.name,
-          ...(date ? { event_date: date, date_kind: kind || null } : {}),
-        });
-      }
-      const res = await fetch(`${API_BASE}/ingest/stream`, { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ files: requests }) });
-      if (!res.ok || !res.body) {
-        const envelope = (await res.json().catch(() => null) as { error?: { message?: string } } | null)?.error;
-        throw Object.assign(new Error(envelope?.message ?? `Request failed (${res.status}). Please try again shortly.`), { http: true });
-      }
-      await readSse(res.body, (kind, data) => {
-        if (kind === 'file_start') { current = data.index; change(current, { status: 'preparing' }); }
-        if (kind === 'progress') {
-          const ready = data.chunks_ready >= data.chunks_total;
-          update(current, (row) => ({
-            wait: !ready && row.wait?.kind === 'quota' && row.wait.until > Date.now() ? row.wait : undefined, status: ready ? 'saving' : 'embedding', chunksTotal: data.chunks_total, chunksReady: data.chunks_ready, chunksReused: data.chunks_reused, retryAttempt: 0 }));
+        const violation = fileBytesViolation(content) ?? fileChunksViolation(chunkText(content).chunkCount);
+        if (violation) {
+          const message = describeLimitViolation(violation);
+          settle(index, 'failed');
+          change(index, { status: 'failed', message, retryable: false });
+          checkLines.push(`${file.name}: failed. ${message}`);
+        } else {
+          // An empty date sends neither field, so re uploads keep their stored dates.
+          sendable.push({ index, bytes: utf8ByteLength(content), request: {
+            content, source_path: file.name, source_name: file.name,
+            ...(date ? { event_date: date, date_kind: kind || null } : {}),
+          } });
         }
-        if (kind === 'retry') {
-          update(current, (row) => ({ status: 'embedding', retryAttempt: Math.max(row.retryAttempt ?? 0, data.attempt), retryMax: data.max_attempts, wait: { kind: 'retry', until: Date.now() + data.wait_ms } }));
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        if (controller.signal.aborted) return;
+      }
+      if (checkLines.length > 0) announce(checkLines.join(' '));
+
+      const groups = planIngestGroups(sendable.map((item) => item.bytes)).map((group) => group.map((i) => sendable[i]!));
+      for (const [groupNumber, group] of groups.entries()) {
+        if (controller.signal.aborted) return;
+        const globals = group.map((item) => item.index);
+        let finished = false;
+        try {
+          const res = await fetch(`${API_BASE}/ingest/stream`, { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ files: group.map((item) => item.request) }) });
+          if (!res.ok || !res.body) {
+            const envelope = (await res.json().catch(() => null) as { error?: { message?: string } } | null)?.error;
+            const fallback = res.status === 413 ? 'Request too large for the server.' : `Request failed (${res.status}). Please try again shortly.`;
+            throw Object.assign(new Error(envelope?.message ?? fallback), { http: true, status: res.status });
+          }
+          await readSse(res.body, (kind, data) => {
+            if (kind === 'file_start') { current = globals[data.index]!; change(current, { status: 'preparing' }); }
+            if (kind === 'progress') {
+              const ready = data.chunks_ready >= data.chunks_total;
+              update(current, (row) => ({
+                wait: !ready && row.wait?.kind === 'quota' && row.wait.until > Date.now() ? row.wait : undefined, status: ready ? 'saving' : 'embedding', chunksTotal: data.chunks_total, chunksReady: data.chunks_ready, chunksReused: data.chunks_reused, retryAttempt: 0 }));
+            }
+            if (kind === 'retry') {
+              update(current, (row) => ({ status: 'embedding', retryAttempt: Math.max(row.retryAttempt ?? 0, data.attempt), retryMax: data.max_attempts, wait: { kind: 'retry', until: Date.now() + data.wait_ms } }));
+            }
+            if (kind === 'quota_wait') change(current, { status: 'embedding', wait: { kind: 'quota', until: Date.now() + data.wait_ms } });
+            if (kind === 'file_done') { settle(current, 'saved'); change(current, { status: 'saved', chunks: data.chunk_count }); announce(`${data.source_path}: saved, ${data.chunk_count} chunks`); }
+            if (kind === 'file_failed') { settle(current, 'failed'); change(current, { status: 'failed', message: data.error, retryable: data.retryable }); announce(`${data.source_path}: failed. ${data.error}`); }
+            if (kind === 'error') throw Object.assign(new Error(data.message), { server: true });
+            if (kind === 'done') finished = true;
+          });
+          if (!finished) throw new Error('connection lost');
+        } catch (err) {
+          // Leaving the page aborts the request; there is nobody left to tell.
+          if (controller.signal.aborted) return;
+          // Only an HTTP answer or a server `error` event carries a message worth showing; a read or network failure is a lost connection.
+          const { http, server, status } = err as { http?: boolean; server?: boolean; status?: number };
+          const reason = (http || server) && err instanceof Error ? err.message : 'connection lost';
+          // A file the server already finished stays as it is; the rest of this group could not be confirmed.
+          failRows(globals, reason, !http || (status ?? 0) >= 500);
+          // Nothing after a failed part is sent; those files can be retried.
+          failRows(groups.slice(groupNumber + 1).flat().map((item) => item.index), 'Not sent: an earlier part failed.', true);
+          if (http) setError(reason);
+          break;
         }
-        if (kind === 'quota_wait') change(current, { status: 'embedding', wait: { kind: 'quota', until: Date.now() + data.wait_ms } });
-        if (kind === 'file_done') { change(current, { status: 'saved', chunks: data.chunk_count }); announce(`${data.source_path}: saved, ${data.chunk_count} chunks`); }
-        if (kind === 'file_failed') { change(current, { status: 'failed', message: data.error, retryable: data.retryable }); announce(`${data.source_path}: failed. ${data.error}`); }
-        if (kind === 'error') throw Object.assign(new Error(data.message), { server: true });
-        if (kind === 'done') finished = true;
-      });
-      if (!finished) throw new Error('connection lost');
+      }
+      if (!controller.signal.aborted) announce(`${lastLine ? `${lastLine} ` : ''}${outcome.filter((result) => result === 'saved').length} saved, ${outcome.filter((result) => result === 'failed').length} failed`);
     } catch (err) {
-      // Leaving the page aborts the request; there is nobody left to tell.
+      // An unexpected failure (for example a file that cannot be read) before or between parts.
       if (controller.signal.aborted) return;
-      // Only an HTTP answer or a server `error` event carries a message worth showing; a read or network failure is a lost connection.
-      const known = (err as { http?: boolean; server?: boolean }).http || (err as { server?: boolean }).server;
-      const reason = known && err instanceof Error ? err.message : 'connection lost';
-      // A file the server already finished stays as it is; the rest could not be confirmed.
-      setUploadRows((rows) => rows.map((row) => row.status === 'saved' || row.status === 'failed'
-        ? row
-        : { ...row, status: 'failed', message: reason, retryable: !(err as { http?: boolean }).http }));
-      if ((err as { http?: boolean }).http) setError(reason);
+      failRows(picked.map((_, index) => index), err instanceof Error && err.message ? err.message : 'connection lost', true);
     } finally {
       if (!controller.signal.aborted) {
         if (ingestAbortRef.current === controller) ingestAbortRef.current = null;
@@ -731,6 +771,7 @@ export default function App() {
                   }}
                 />
               </label>
+              <p className="field-note">{`Up to ${INGEST_MAX_FILE_BYTES / 1_048_576} MiB and ${INGEST_MAX_CHUNKS_PER_FILE.toLocaleString('en-US')} chunks per file. Large selections are sent in parts.`}</p>
               {uploadRows.length > 0 && (
                 <ul className="upload-rows" aria-label="Upload progress">
                   {uploadRows.map((row, index) => (

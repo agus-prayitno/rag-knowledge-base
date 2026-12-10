@@ -3,6 +3,7 @@ export class RagError extends Error { constructor(public readonly code:RagErrorC
 export const validationError=(m:string)=>new RagError('VALIDATION_ERROR',m,400);
 export const notFoundError=(m:string)=>new RagError('NOT_FOUND',m,404);
 export const unsupportedMediaTypeError=(m:string)=>new RagError('UNSUPPORTED_MEDIA_TYPE',m,415);
+export const limitExceededError=(m:string)=>new RagError('LIMIT_EXCEEDED',m,413);
 export const repositoryError=(m:string)=>new RagError('REPOSITORY_ERROR',m,500);
 export const embeddingProviderError=(m:string)=>new RagError('EMBEDDING_PROVIDER_ERROR',m,502);
 export const generationProviderError=(m:string)=>new RagError('GENERATION_PROVIDER_ERROR',m,502);

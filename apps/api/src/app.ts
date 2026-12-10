@@ -2,7 +2,7 @@ import Fastify from 'fastify';
 import staticPlugin from '@fastify/static';
 import pressure from '@fastify/under-pressure';
 import {
-  DEFAULT_SESSION_IDLE_MINUTES, DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, MAX_SUMMARY_CHARS, MAX_TURN_ANSWER_CHARS, MAX_TURN_QUESTION_CHARS, MAX_TURN_SOURCE_PATHS,
+  DEFAULT_SESSION_IDLE_MINUTES, INGEST_BODY_LIMIT_BYTES, INGEST_MAX_CHUNKS_PER_FILE, INGEST_MAX_FILE_BYTES, batchViolation, describeLimitViolation, limitExceededError, DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, MAX_SUMMARY_CHARS, MAX_TURN_ANSWER_CHARS, MAX_TURN_QUESTION_CHARS, MAX_TURN_SOURCE_PATHS,
   parseDateRange, parseEventDate, sessionBytes, toErrorEnvelope, validationError, type ChatSession, type IngestSseEvent, type PublicConfig,
 } from '@rag/domain';
 import { IngestStageError, toIngestFailure } from './ingest-failure.js';
@@ -14,14 +14,16 @@ const tagSchema = { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }]
 const nullableTextSchema = (maxLength: number) => ({ type: ['string', 'null'], maxLength }) as const;
 const ingestFileSchema = {
   type: 'object', additionalProperties: false, required: ['source_path', 'content'],
-  properties: { source_path: sourcePathSchema, source_name: { type: 'string', minLength: 1, maxLength: 255 }, content: { type: 'string', maxLength: 5_000_000 }, tag: { ...tagSchema, description: 'Omit to keep the stored tag; null clears it' }, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) },
+  properties: { source_path: sourcePathSchema, source_name: { type: 'string', minLength: 1, maxLength: 255 }, content: { type: 'string' }, tag: { ...tagSchema, description: 'Omit to keep the stored tag; null clears it' }, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) },
 } as const;
 
 const ingestBodySchema = { type: 'object', additionalProperties: false, required: ['files'], properties: { files: { type: 'array', minItems: 1, items: ingestFileSchema } } } as const;
 
+const INGEST_ROUTES: readonly string[] = ['/api/rag/ingest', '/api/rag/ingest/stream'];
+
 const toolDefinitions = {
   search_knowledge_base: { description: 'Search the knowledge base and return retrieved excerpts.', inputSchema: { type: 'object', additionalProperties: false, required: ['question'], properties: { question: { type: 'string', minLength: 1, maxLength: 20_000 }, top_k: { type: 'integer', minimum: 1, maximum: 20 }, date_from: nullableTextSchema(10), date_to: nullableTextSchema(10), today: nullableTextSchema(10), infer_range: { type: 'boolean' } } } },
-  ingest_document: { description: 'Ingest a Markdown or plain-text document. Omit tag to keep the stored tag; send null to clear it.', inputSchema: ingestFileSchema },
+  ingest_document: { description: `Ingest a Markdown or plain-text document (up to ${INGEST_MAX_FILE_BYTES / 1_048_576} MiB of UTF-8 content and ${INGEST_MAX_CHUNKS_PER_FILE.toLocaleString('en-US')} chunks). Omit tag to keep the stored tag; send null to clear it.`, inputSchema: ingestFileSchema },
   set_document_tag: { description: 'Set or remove a document tag.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path', 'tag'], properties: { source_path: sourcePathSchema, tag: tagSchema } } },
   set_document_date: { description: 'Set or clear the closure or occurrence date of a document.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path', 'event_date'], properties: { source_path: sourcePathSchema, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) } } },
   delete_document: { description: 'Delete a document and all its chunks.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path'], properties: { source_path: sourcePathSchema } } },
@@ -123,14 +125,28 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
   const app = Fastify({ logger: true, bodyLimit: 5_100_000 });
   if (staticRoot) { app.register(staticPlugin, { root: staticRoot, wildcard: false }); app.get<{ Params: { '*': string } }>('/assets/*', async (request, reply) => reply.sendFile(`assets/${request.params['*']}`)); }
   app.register(pressure, { healthCheck: async () => { await service.documents(); return true; }, healthCheckInterval: 5_000, exposeStatusRoute: '/ready' });
-  app.setErrorHandler((error, _request, reply) => { const envelope = toErrorEnvelope(error); reply.code(envelope.status).send({ error: envelope.error }); });
+  // Runs after schema validation and before the stream route hijacks the reply, so a too big request is a plain 413.
+  const ingestRequestLimits = async (request: { body?: unknown; log: { warn: (o: object, m: string) => void } }) => {
+    const files = (request.body as { files: { content: string }[] }).files;
+    const violation = batchViolation(files.map((file) => file.content));
+    if (!violation) return;
+    request.log.warn({ op: 'ingest_limit', limit: violation.limit, actual: violation.actual, max: violation.max }, 'Ingest request over limit');
+    throw limitExceededError(describeLimitViolation(violation));
+  };
+  const ingestRoute = { schema: { body: ingestBodySchema }, bodyLimit: INGEST_BODY_LIMIT_BYTES, preHandler: ingestRequestLimits };
+  app.setErrorHandler((error, request, reply) => {
+    if ((error as { code?: string }).code === 'FST_ERR_CTP_BODY_TOO_LARGE' && INGEST_ROUTES.includes(request.routeOptions.url ?? '')) {
+      reply.code(413).send({ error: { code: 'LIMIT_EXCEEDED', message: `Request body is larger than ${request.routeOptions.bodyLimit / 1_048_576} MiB.` } }); return;
+    }
+    const envelope = toErrorEnvelope(error); reply.code(envelope.status).send({ error: envelope.error });
+  });
   // Liveness intentionally does not depend on PostgreSQL or Gemini.
   app.get('/health', { config: { pressureHandler: () => null } }, async () => ({ status: 'ok' }));
   app.get('/api/rag/health', async () => ({ status: 'ok', embeddingConfigured: Boolean(process.env.GEMINI_API_KEY) }));
   app.get('/api/rag/config', async (): Promise<PublicConfig> => ({ jiraBaseUrl: jiraBaseUrlFromEnv(env), chatSession: { maxBytes: sessionLimits.maxBytes, maxTurns: sessionLimits.maxTurns, idleMinutes: sessionLimits.idleMinutes } }));
   app.get('/api/rag/documents', async () => ({ documents: await service.documents() }));
-  app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest', { schema: { body: ingestBodySchema } }, async (request, reply) => { const watch = watchDisconnect(reply.raw); try { const result = await service.batch(request.body.files as Parameters<RagService['batch']>[0], watch.signal); reply.code(result.has_failures ? 207 : 200); return result; } finally { watch.dispose(); } });
-  app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest/stream', { schema: { body: ingestBodySchema } }, async (request, reply) => {
+  app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest', ingestRoute, async (request, reply) => { const watch = watchDisconnect(reply.raw); try { const result = await service.batch(request.body.files as Parameters<RagService['batch']>[0], watch.signal); reply.code(result.has_failures ? 207 : 200); return result; } finally { watch.dispose(); } });
+  app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest/stream', ingestRoute, async (request, reply) => {
     // The body is already validated, so a bad request got its normal 400 before this point.
     reply.hijack(); reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
     const watch = watchDisconnect(reply.raw);

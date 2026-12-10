@@ -7,6 +7,10 @@ import {
   FileIdentityResolver,
   chunkText,
   deriveTag,
+  describeLimitViolation,
+  fileBytesViolation,
+  fileChunksViolation,
+  limitExceededError,
   isFollowUp,
   describeEmptyQuestionRange,
   describeEmptyRange,
@@ -23,6 +27,7 @@ import {
   type ChatNotice,
   type ChatSession,
   type ChatSource,
+  type IngestLimit,
   type DateRange,
   type DeleteFileResult,
   type DocumentSummary,
@@ -561,6 +566,7 @@ export class RagService {
     let fileId: string | undefined;
     let total = 0;
     let reused = 0;
+    let limit: IngestLimit | undefined;
     // One info line per file that finished (not one that was cancelled), never with text or keys.
     const finish = (outcome: 'ok' | 'failed') => this.logger.info({
       op: 'ingest',
@@ -570,7 +576,7 @@ export class RagService {
       groups: usage.groups,
       quota_wait_ms: Math.round(usage.quotaWaitMs),
       outcome,
-      ...(outcome === 'failed' ? { stage } : {}),
+      ...(outcome === 'failed' ? { stage, ...(limit === undefined ? {} : { limit }) } : {}),
       elapsed_ms: Math.round(performance.now() - startedAt),
     }, 'Ingest finished');
     try {
@@ -578,6 +584,9 @@ export class RagService {
       if (!/\.(md|markdown|txt|text)$/i.test(request.source_path)) {
         throw unsupportedMediaTypeError('Only markdown and text files are supported');
       }
+
+      const bytesOver = fileBytesViolation(request.content);
+      if (bytesOver) { limit = bytesOver.limit; throw limitExceededError(describeLimitViolation(bytesOver)); }
 
       // Validate the date before any embedding call or database work.
       const dateUpdate = dateUpdateFrom(request);
@@ -590,6 +599,8 @@ export class RagService {
       fileId = identity.file_id;
       const chunks = chunkText(request.content).chunks;
       total = chunks.length;
+      const chunksOver = fileChunksViolation(total);
+      if (chunksOver) { limit = chunksOver.limit; throw limitExceededError(describeLimitViolation(chunksOver)); }
       listener.progress?.({ chunks_total: total, chunks_ready: 0, chunks_reused: 0 });
 
       stage = 'embed';

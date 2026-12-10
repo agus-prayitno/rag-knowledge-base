@@ -55,7 +55,7 @@ describe('streamed upload rows', () => {
     upload();
 
     await waitFor(() => expect(view.container.textContent).toContain('Waiting'));
-    expect(api.urls).toContain('/api/rag/ingest/stream'); // same origin, relative URL
+    await waitFor(() => expect(api.urls).toContain('/api/rag/ingest/stream')); // same origin, relative URL
     stream.push(frame('file_start', { source_path: 'big.md', index: 0, total_files: 2 }));
     await waitFor(() => expect(view.container.textContent).toContain('Preparing'));
     stream.push(frame('progress', { source_path: 'big.md', chunks_total: 110, chunks_ready: 50, chunks_reused: 0 }));
