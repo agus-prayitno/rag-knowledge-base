@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { buildApp } from './app.js';
+import { DEFAULT_REQUEST_LIMITS } from './rate-limit.js';
 import { MemoryRepository, resolveDate } from './repository.js';
 import { FakeEmbedder, RagService, dateUpdateFrom } from './service.js';
 
@@ -10,7 +11,7 @@ function setup(key = '') {
   const embedder = new FakeEmbedder();
   const embed = vi.spyOn(embedder, 'embed');
   const service = new RagService(repo, embedder, key);
-  const app = buildApp(service);
+  const app = buildApp(service, undefined, process.env, undefined, { ...DEFAULT_REQUEST_LIMITS, ingestPerWindow: 1000 });
   const ingest = (file: object) => app.inject({ method: 'POST', url: '/api/rag/ingest', payload: { files: [file] } });
   const docs = async () => (await app.inject({ method: 'GET', url: '/api/rag/documents' })).json().documents;
   return { repo, service, app, embed, ingest, docs };

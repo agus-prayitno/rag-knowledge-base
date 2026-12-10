@@ -68,3 +68,19 @@ export class PrioritySemaphore {
     }
   }
 }
+
+/** A fixed number of slots for long calls. It never queues: a full pool refuses at once. */
+export class SlotPool {
+  private used = 0;
+  constructor(readonly size: number) {}
+
+  get inUse(): number { return this.used; }
+
+  /** Returns an idempotent release function, or null when every slot is taken. */
+  tryAcquire(): (() => void) | null {
+    if (this.used >= this.size) return null;
+    this.used += 1;
+    let released = false;
+    return () => { if (released) return; released = true; this.used -= 1; };
+  }
+}

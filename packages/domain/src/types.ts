@@ -7,7 +7,7 @@ export interface DeleteFileResult { file_id:string; source_path:string; deleted_
 export interface SetDateResult { file_id:string; source_path:string; event_date:string|null; date_kind:DateKind|null }
 export interface SetTagResult { file_id:string|null; source_path:string; tag:string|null }
 export interface ChatSource { file_id:string; source_path:string; chunk_index:number; similarity:number; snippet:string; event_date:string|null; date_kind:DateKind|null }
-export type RagErrorCode='VALIDATION_ERROR'|'NOT_FOUND'|'DIMENSION_MISMATCH'|'EMBEDDING_PROVIDER_ERROR'|'GENERATION_PROVIDER_ERROR'|'REPOSITORY_ERROR'|'UNSUPPORTED_MEDIA_TYPE'|'LIMIT_EXCEEDED'|'INTERNAL_ERROR';
+export type RagErrorCode='VALIDATION_ERROR'|'NOT_FOUND'|'DIMENSION_MISMATCH'|'EMBEDDING_PROVIDER_ERROR'|'GENERATION_PROVIDER_ERROR'|'REPOSITORY_ERROR'|'UNSUPPORTED_MEDIA_TYPE'|'LIMIT_EXCEEDED'|'RATE_LIMITED'|'TOO_MANY_STREAMS'|'INTERNAL_ERROR';
 export type ChatNoticeCode = RagErrorCode|'FOLLOW_UP_NOT_REWRITTEN'|'SESSION_NOT_SUMMARIZED';
 export interface ChatNotice { code:ChatNoticeCode; message:string; reason?:string }
 export interface ChatGenerationResult { answer:string; sources:ChatSource[]; notice?:ChatNotice; question_range?:QuestionRange }

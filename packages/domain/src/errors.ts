@@ -1,5 +1,9 @@
 import type { RagErrorCode } from './types.js';
 export class RagError extends Error { constructor(public readonly code:RagErrorCode, message:string, public readonly status=400){super(message)} }
+/** A refusal because of a request budget or a full slot pool: status 429 with a retry hint. It has no `statusCode`, so `toErrorEnvelope` keeps its code. */
+export class RateLimitError extends RagError { constructor(code:'RATE_LIMITED'|'TOO_MANY_STREAMS',message:string,public readonly retryAfterSeconds:number){super(code,message,429)} }
+export const rateLimitedError=(seconds:number)=>new RateLimitError('RATE_LIMITED',`Too many requests. Try again in ${seconds} seconds.`,seconds);
+export const tooManyStreamsError=(seconds:number)=>new RateLimitError('TOO_MANY_STREAMS',`The server is busy. Try again in ${seconds} seconds.`,seconds);
 export const validationError=(m:string)=>new RagError('VALIDATION_ERROR',m,400);
 export const notFoundError=(m:string)=>new RagError('NOT_FOUND',m,404);
 export const unsupportedMediaTypeError=(m:string)=>new RagError('UNSUPPORTED_MEDIA_TYPE',m,415);
@@ -8,4 +12,9 @@ export const repositoryError=(m:string)=>new RagError('REPOSITORY_ERROR',m,500);
 export const embeddingProviderError=(m:string)=>new RagError('EMBEDDING_PROVIDER_ERROR',m,502);
 export const generationProviderError=(m:string)=>new RagError('GENERATION_PROVIDER_ERROR',m,502);
 export const dimensionMismatchError=(m:string)=>new RagError('DIMENSION_MISMATCH',m,409);
-export function toErrorEnvelope(e:unknown){if(e&&typeof e==='object'&&'statusCode' in e&&typeof (e as {statusCode:unknown}).statusCode==='number'){const x=e as {statusCode:number;message?:string};return {status:x.statusCode,error:{code:'VALIDATION_ERROR',message:x.message??'Invalid request'}}}const err=e instanceof RagError?e:new RagError('INTERNAL_ERROR',e instanceof Error?e.message:'Unexpected error',500);return {status:err.status,error:{code:err.code,message:err.message}}}
+export function toErrorEnvelope(e:unknown){
+  if(e instanceof RateLimitError)return {status:e.status,error:{code:e.code,message:e.message,retry_after_seconds:e.retryAfterSeconds}};
+  if(e instanceof RagError)return {status:e.status,error:{code:e.code,message:e.message}};
+  if(e&&typeof e==='object'&&'statusCode' in e&&typeof (e as {statusCode:unknown}).statusCode==='number'){const x=e as {statusCode:number;message?:string};return {status:x.statusCode,error:{code:'VALIDATION_ERROR' as const,message:x.message??'Invalid request'}}}
+  return {status:500,error:{code:'INTERNAL_ERROR' as const,message:e instanceof Error?e.message:'Unexpected error'}};
+}

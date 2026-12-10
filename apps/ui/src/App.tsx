@@ -43,14 +43,26 @@ interface UploadRow {
   retryAttempt?: number;
   retryMax?: number;
   /** The newest wait the server told us about. A `progress` clears a retry wait, but a quota wait stays until `until` (epoch ms) passes, since a later group may still be waiting. */
-  wait?: { kind: 'retry' | 'quota'; until: number };
+  wait?: { kind: 'retry' | 'quota' | 'busy'; until: number };
 }
 
 const waitSeconds = (until: number, now: number) => Math.max(1, Math.ceil((until - now) / 1000));
+/** Seconds a refused (429) request should wait: the body hint, else the `Retry-After` header, else 5. */
+async function retryHintSeconds(res: Response): Promise<number> {
+  const body = await res.json().catch(() => null) as { error?: { retry_after_seconds?: unknown } } | null;
+  const fromBody = body?.error?.retry_after_seconds;
+  if (typeof fromBody === 'number' && fromBody > 0) return Math.ceil(fromBody);
+  const header = Number(res.headers.get('Retry-After'));
+  return Number.isFinite(header) && header > 0 ? Math.ceil(header) : 5;
+}
+const BUSY_MAX_WAIT_SECONDS = 60;
+const BUSY_MAX_RESENDS = 3;
+const busyMessage = (seconds: number) => `The server is busy. Try again in ${seconds} seconds.`;
 const activeWait = (row: UploadRow, now: number) => (row.wait && row.wait.until > now ? row.wait : undefined);
 
 function uploadStatusText(row: UploadRow, now: number): string {
   const wait = activeWait(row, now);
+  if (wait?.kind === 'busy' && row.status !== 'failed') return `Server busy, retrying in ${waitSeconds(wait.until, now)}s`;
   switch (row.status) {
     case 'waiting': return 'Waiting';
     case 'preparing': return 'Preparing';
@@ -503,7 +515,23 @@ export default function App() {
         const globals = group.map((item) => item.index);
         let finished = false;
         try {
-          const res = await fetch(`${API_BASE}/ingest/stream`, { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ files: group.map((item) => item.request) }) });
+          let res: Response;
+          for (let resends = 0; ; resends += 1) {
+            res = await fetch(`${API_BASE}/ingest/stream`, { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ files: group.map((item) => item.request) }) });
+            if (res.status !== 429) break;
+            // Busy or over the budget: wait the hint (at most a minute), then send the same part again, a few times at most.
+            const seconds = Math.min(await retryHintSeconds(res), BUSY_MAX_WAIT_SECONDS);
+            if (resends >= BUSY_MAX_RESENDS) throw Object.assign(new Error('Server busy. Try again shortly.'), { http: true, status: 429 });
+            const until = Date.now() + seconds * 1000;
+            globals.forEach((index) => change(index, { wait: { kind: 'busy', until } }));
+            await new Promise<void>((resolve) => {
+              const done = () => { clearTimeout(timer); controller.signal.removeEventListener('abort', done); resolve(); };
+              const timer = setTimeout(done, seconds * 1000);
+              controller.signal.addEventListener('abort', done, { once: true });
+            });
+            if (controller.signal.aborted) return;
+            globals.forEach((index) => change(index, { wait: undefined }));
+          }
           if (!res.ok || !res.body) {
             const envelope = (await res.json().catch(() => null) as { error?: { message?: string } } | null)?.error;
             const fallback = res.status === 413 ? 'Request too large for the server.' : `Request failed (${res.status}). Please try again shortly.`;
@@ -533,7 +561,7 @@ export default function App() {
           const { http, server, status } = err as { http?: boolean; server?: boolean; status?: number };
           const reason = (http || server) && err instanceof Error ? err.message : 'connection lost';
           // A file the server already finished stays as it is; the rest of this group could not be confirmed.
-          failRows(globals, reason, !http || (status ?? 0) >= 500);
+          failRows(globals, reason, !http || status === 429 || (status ?? 0) >= 500);
           // Nothing after a failed part is sent; those files can be retried.
           failRows(groups.slice(groupNumber + 1).flat().map((item) => item.index), 'Not sent: an earlier part failed.', true);
           if (http) setError(reason);
@@ -664,6 +692,7 @@ export default function App() {
     try {
       const body = { question: q, today: localToday(), ...(isFollowUp(sent) ? { session: sent } : {}), ...(allDates ? { infer_range: false } : { ...(rangeFrom ? { date_from: rangeFrom } : {}), ...(rangeTo ? { date_to: rangeTo } : {}) }) };
       const res = await fetch(`${API_BASE}/chat`, { method: 'POST', signal: controller.signal, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      if (res.status === 429) throw Object.assign(new Error('rate limited'), { busySeconds: await retryHintSeconds(res) });
       if (!res.ok || !res.body) throw new Error(`Chat request failed (${res.status})`);
       let completed = false;
       await readSse(res.body, (kind, data) => {
@@ -691,7 +720,13 @@ export default function App() {
       setError(null);
     } catch (err) {
       if (!live()) return; // a Reset stopped this stream; its AbortError is not an error
-      const e = err as Error & { code?: string };
+      const e = err as Error & { code?: string; busySeconds?: number };
+      if (e.busySeconds !== undefined) {
+        // Refused before any answer: say so in the bubble, give the question back if the box is still empty, and keep it out of memory.
+        applyMessages((m) => m.map((message) => message.id === assistantId ? { ...message, text: busyMessage(e.busySeconds!) } : message));
+        if (!allDates && questionRef.current?.value === '') setQuestion(q);
+        return;
+      }
       applyMessages((m) => m.map((message) => message.id === assistantId ? {
         ...message,
         text: message.text || 'Sorry, I could not answer that right now. Please try again in a moment — if the problem persists, the service may be temporarily unavailable.',

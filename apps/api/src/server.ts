@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url';
 import { DEFAULT_SESSION_IDLE_MINUTES, DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, DEFAULT_SESSION_SUMMARY_BYTES } from '@rag/domain';
 import { Pool } from 'pg';
 import { buildApp } from './app.js';
+import { DEFAULT_REQUEST_LIMITS, type RequestLimits } from './rate-limit.js';
 import { PgRepository } from './repository.js';
 import { QuotaWindow } from './quota.js';
 import { createDeferredLogger, type ProviderLogger } from './provider.js';
@@ -64,6 +65,31 @@ export function providerLimitsFromEnv(env: NodeJS.ProcessEnv): { limits: Provide
       limits[key] = fallback;
       warnings.push(`${variable} must be a whole number from ${min} to ${max}; using the default ${fallback}.`);
     }
+  }
+  return { limits, warnings };
+}
+
+const requestLimitSettings = [
+  { key: 'windowSeconds', variable: 'RATE_LIMIT_WINDOW_SECONDS', min: 10, max: 3600 },
+  { key: 'chatPerWindow', variable: 'RATE_LIMIT_CHAT_PER_WINDOW', min: 1, max: 1000 },
+  { key: 'ingestPerWindow', variable: 'RATE_LIMIT_INGEST_PER_WINDOW', min: 1, max: 1000 },
+  { key: 'mcpPerWindow', variable: 'RATE_LIMIT_MCP_PER_WINDOW', min: 1, max: 10000 },
+  { key: 'chatSlots', variable: 'STREAM_SLOTS_CHAT', min: 1, max: 64 },
+  { key: 'ingestSlots', variable: 'STREAM_SLOTS_INGEST', min: 1, max: 16 },
+  { key: 'chatBusyRetrySeconds', variable: 'STREAM_BUSY_RETRY_SECONDS_CHAT', min: 1, max: 60 },
+  { key: 'ingestBusyRetrySeconds', variable: 'STREAM_BUSY_RETRY_SECONDS_INGEST', min: 1, max: 300 },
+] as const;
+
+/** Reads the request rate and stream slot limits once; an unusable value falls back to its default with a warning. */
+export function requestLimitsFromEnv(env: NodeJS.ProcessEnv): { limits: RequestLimits; warnings: string[] } {
+  const limits = { ...DEFAULT_REQUEST_LIMITS };
+  const warnings: string[] = [];
+  for (const { key, variable, min, max } of requestLimitSettings) {
+    const raw = env[variable]?.trim();
+    if (raw === undefined || raw === '') continue;
+    const value = /^\d+$/.test(raw) ? Number(raw) : Number.NaN;
+    if (value >= min && value <= max) limits[key] = value;
+    else warnings.push(`${variable} must be a whole number from ${min} to ${max}; using the default ${DEFAULT_REQUEST_LIMITS[key]}.`);
   }
   return { limits, warnings };
 }
@@ -137,7 +163,8 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
   const { limits, warnings: limitWarnings } = providerLimitsFromEnv(env);
   const { timeZone, warnings: zoneWarnings } = timezoneFromEnv(env);
   const { settings: session, warnings: sessionWarnings } = chatSessionFromEnv(env);
-  const warnings = [...limitWarnings, ...zoneWarnings, ...sessionWarnings];
+  const { limits: requestLimits, warnings: requestWarnings } = requestLimitsFromEnv(env);
+  const warnings = [...limitWarnings, ...zoneWarnings, ...sessionWarnings, ...requestWarnings];
   const logger = createDeferredLogger();
   const embedder = new GeminiEmbedder({
     timeoutMs: limits.embedTimeoutMs,
@@ -161,7 +188,7 @@ export async function startServer(env: NodeJS.ProcessEnv = process.env) {
     sessionSummaryBytes: session.summaryBytes,
     logger,
     today: () => todayInZone(timeZone),
-  }), uiRoot, env, { maxBytes: session.maxBytes, maxTurns: session.maxTurns, idleMinutes: session.idleMinutes }) as unknown as ClosableApp;
+  }), uiRoot, env, { maxBytes: session.maxBytes, maxTurns: session.maxTurns, idleMinutes: session.idleMinutes }, requestLimits) as unknown as ClosableApp;
   logger.bind(app.log);
   for (const warning of warnings) logger.warn({}, warning);
   app.addHook('onClose', async () => pool.end());

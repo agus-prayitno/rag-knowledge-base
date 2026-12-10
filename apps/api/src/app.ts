@@ -3,9 +3,11 @@ import staticPlugin from '@fastify/static';
 import pressure from '@fastify/under-pressure';
 import {
   DEFAULT_SESSION_IDLE_MINUTES, INGEST_BODY_LIMIT_BYTES, INGEST_MAX_CHUNKS_PER_FILE, INGEST_MAX_FILE_BYTES, batchViolation, describeLimitViolation, limitExceededError, DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, MAX_SUMMARY_CHARS, MAX_TURN_ANSWER_CHARS, MAX_TURN_QUESTION_CHARS, MAX_TURN_SOURCE_PATHS,
-  parseDateRange, parseEventDate, sessionBytes, toErrorEnvelope, validationError, type ChatSession, type IngestSseEvent, type PublicConfig,
+  parseDateRange, parseEventDate, rateLimitedError, RateLimitError, sessionBytes, toErrorEnvelope, tooManyStreamsError, validationError, type ChatSession, type IngestSseEvent, type PublicConfig,
 } from '@rag/domain';
+import { SlotPool } from './concurrency.js';
 import { IngestStageError, toIngestFailure } from './ingest-failure.js';
+import { DEFAULT_REQUEST_LIMITS, FixedWindowCounter, type RequestLimits } from './rate-limit.js';
 import type { ChatAsk, RagService } from './service.js';
 
 const sourcePathSchema = { type: 'string', minLength: 1, maxLength: 4096 } as const;
@@ -67,7 +69,6 @@ function parseMcpArguments(name: ToolName, args: unknown): Record<string, unknow
       rejectUnexpectedArguments(args, ['source_path']); requireString(args.source_path, 'source_path'); return args;
   }
 }
-async function writeSse(raw: { write(text: string): boolean; once(event: 'drain', listener: () => void): void }, text: string): Promise<void> { if (!raw.write(text)) await new Promise<void>((resolve) => raw.once('drain', resolve)); }
 
 interface SseSocket { write(text: string): boolean; once(event: 'drain', listener: () => void): unknown; off(event: 'drain', listener: () => void): unknown; destroyed: boolean; writableEnded: boolean }
 
@@ -121,8 +122,35 @@ const sessionSchema = (limits: ChatSessionLimits) => ({
   },
 }) as const;
 
-export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.ProcessEnv = process.env, sessionLimits: ChatSessionLimits = { maxBytes: DEFAULT_SESSION_MAX_BYTES, maxTurns: DEFAULT_SESSION_MAX_TURNS, idleMinutes: DEFAULT_SESSION_IDLE_MINUTES }) {
-  const app = Fastify({ logger: true, bodyLimit: 5_100_000 });
+export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.ProcessEnv = process.env, sessionLimits: ChatSessionLimits = { maxBytes: DEFAULT_SESSION_MAX_BYTES, maxTurns: DEFAULT_SESSION_MAX_TURNS, idleMinutes: DEFAULT_SESSION_IDLE_MINUTES }, requestLimits: RequestLimits = DEFAULT_REQUEST_LIMITS) {
+  // Trust exactly one hop (the Ingress): `request.ip` is the address that proxy appended to `X-Forwarded-For`, so a value a caller adds in front is ignored.
+  // A direct call has no header and uses the socket address. (A hop count of 1 did not behave this way in the Fastify version in use, so a function is used.)
+  const app = Fastify({ logger: true, bodyLimit: 5_100_000, trustProxy: (_address, hop) => hop < 1 });
+  const windowMs = requestLimits.windowSeconds * 1000;
+  const chatCounter = new FixedWindowCounter(requestLimits.chatPerWindow, windowMs);
+  const ingestCounter = new FixedWindowCounter(requestLimits.ingestPerWindow, windowMs);
+  const mcpCounter = new FixedWindowCounter(requestLimits.mcpPerWindow, windowMs);
+  const chatPool = new SlotPool(requestLimits.chatSlots);
+  const ingestPool = new SlotPool(requestLimits.ingestSlots);
+  app.addHook('onClose', async () => { chatCounter.close(); ingestCounter.close(); mcpCounter.close(); });
+  type LimitLog = { routeOptions: { url?: string }; log: { warn: (o: object, m: string) => void } };
+  // Logs carry the route and the limit, never the client address or any content.
+  const logRefusal = (request: LimitLog, op: 'rate_limited' | 'streams_busy', limit: string, max: number) => request.log.warn({ op, route: request.routeOptions.url, limit, max }, op === 'rate_limited' ? 'Request over rate limit' : 'Too many open streams');
+  /** Counts the call on arrival (before the body is read) and refuses it when the key is over its budget. */
+  const spendBudget = (request: LimitLog & { ip: string }, counter: FixedWindowCounter, limit: string) => {
+    const decision = counter.hit(request.ip);
+    if (decision.allowed) return;
+    logRefusal(request, 'rate_limited', limit, counter.max);
+    throw rateLimitedError(decision.retryAfterSeconds);
+  };
+  const limitRate = (counter: FixedWindowCounter, limit: string) => async (request: LimitLog & { ip: string }) => { spendBudget(request, counter, limit); };
+  /** Takes a slot or refuses at once. The caller must call the returned release exactly as the first thing in its `finally`. */
+  const takeSlot = (request: LimitLog, pool: SlotPool, limit: string, busySeconds: number) => {
+    const release = pool.tryAcquire();
+    if (release) return release;
+    logRefusal(request, 'streams_busy', limit, pool.size);
+    throw tooManyStreamsError(busySeconds);
+  };
   if (staticRoot) { app.register(staticPlugin, { root: staticRoot, wildcard: false }); app.get<{ Params: { '*': string } }>('/assets/*', async (request, reply) => reply.sendFile(`assets/${request.params['*']}`)); }
   app.register(pressure, { healthCheck: async () => { await service.documents(); return true; }, healthCheckInterval: 5_000, exposeStatusRoute: '/ready' });
   // Runs after schema validation and before the stream route hijacks the reply, so a too big request is a plain 413.
@@ -133,49 +161,67 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
     request.log.warn({ op: 'ingest_limit', limit: violation.limit, actual: violation.actual, max: violation.max }, 'Ingest request over limit');
     throw limitExceededError(describeLimitViolation(violation));
   };
-  const ingestRoute = { schema: { body: ingestBodySchema }, bodyLimit: INGEST_BODY_LIMIT_BYTES, preHandler: ingestRequestLimits };
+  const ingestRoute = { schema: { body: ingestBodySchema }, bodyLimit: INGEST_BODY_LIMIT_BYTES, onRequest: limitRate(ingestCounter, 'ingest'), preHandler: ingestRequestLimits };
   app.setErrorHandler((error, request, reply) => {
     if ((error as { code?: string }).code === 'FST_ERR_CTP_BODY_TOO_LARGE' && INGEST_ROUTES.includes(request.routeOptions.url ?? '')) {
       reply.code(413).send({ error: { code: 'LIMIT_EXCEEDED', message: `Request body is larger than ${request.routeOptions.bodyLimit / 1_048_576} MiB.` } }); return;
     }
-    const envelope = toErrorEnvelope(error); reply.code(envelope.status).send({ error: envelope.error });
+    const envelope = toErrorEnvelope(error);
+    if (error instanceof RateLimitError) reply.header('Retry-After', String(error.retryAfterSeconds));
+    reply.code(envelope.status).send({ error: envelope.error });
   });
   // Liveness intentionally does not depend on PostgreSQL or Gemini.
   app.get('/health', { config: { pressureHandler: () => null } }, async () => ({ status: 'ok' }));
   app.get('/api/rag/health', async () => ({ status: 'ok', embeddingConfigured: Boolean(process.env.GEMINI_API_KEY) }));
   app.get('/api/rag/config', async (): Promise<PublicConfig> => ({ jiraBaseUrl: jiraBaseUrlFromEnv(env), chatSession: { maxBytes: sessionLimits.maxBytes, maxTurns: sessionLimits.maxTurns, idleMinutes: sessionLimits.idleMinutes } }));
   app.get('/api/rag/documents', async () => ({ documents: await service.documents() }));
-  app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest', ingestRoute, async (request, reply) => { const watch = watchDisconnect(reply.raw); try { const result = await service.batch(request.body.files as Parameters<RagService['batch']>[0], watch.signal); reply.code(result.has_failures ? 207 : 200); return result; } finally { watch.dispose(); } });
+  app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest', ingestRoute, async (request, reply) => { const release = takeSlot(request, ingestPool, 'ingest_slots', requestLimits.ingestBusyRetrySeconds); const watch = watchDisconnect(reply.raw); try { const result = await service.batch(request.body.files as Parameters<RagService['batch']>[0], watch.signal); reply.code(result.has_failures ? 207 : 200); return result; } finally { release(); watch.dispose(); } });
   app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest/stream', ingestRoute, async (request, reply) => {
-    // The body is already validated, so a bad request got its normal 400 before this point.
-    reply.hijack(); reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-    const watch = watchDisconnect(reply.raw);
-    const write = abortSafeWriter(reply.raw, watch.signal);
-    const send = (event: IngestSseEvent) => write(`event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`);
-    const heartbeat = setInterval(() => { void write(': heartbeat\n\n'); }, 15_000);
+    // The body is already validated, so a bad request got its normal 400 before this point. A full pool is a normal 429, still before the hijack.
+    const release = takeSlot(request, ingestPool, 'ingest_slots', requestLimits.ingestBusyRetrySeconds);
+    let heartbeat: NodeJS.Timeout | undefined; let watch: ReturnType<typeof watchDisconnect> | undefined;
     // Events are written in order; the engine does not wait for the socket.
     let pending: Promise<void> = Promise.resolve();
     try {
-      const summary = await service.batch(request.body.files as Parameters<RagService['batch']>[0], watch.signal, (event) => { pending = pending.then(() => send(event)); });
-      await pending;
-      await send({ event: 'done', data: summary });
-    } catch (error) {
-      if (!watch.signal.aborted && !reply.raw.destroyed) { request.log.error({ err: error }, 'Ingest stream failed'); await pending.catch(() => undefined); await send({ event: 'error', data: { code: 'INTERNAL_ERROR', message: 'The upload could not be completed. Please try again.' } }); }
-    } finally { clearInterval(heartbeat); watch.dispose(); reply.raw.end(); }
+      reply.hijack(); reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      const active = watch = watchDisconnect(reply.raw);
+      const write = abortSafeWriter(reply.raw, active.signal);
+      const send = (event: IngestSseEvent) => write(`event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`);
+      heartbeat = setInterval(() => { void write(': heartbeat\n\n'); }, 15_000);
+      try {
+        const summary = await service.batch(request.body.files as Parameters<RagService['batch']>[0], active.signal, (event) => { pending = pending.then(() => send(event)); });
+        await pending;
+        await send({ event: 'done', data: summary });
+      } catch (error) {
+        if (!active.signal.aborted && !reply.raw.destroyed) { request.log.error({ err: error }, 'Ingest stream failed'); await pending.catch(() => undefined); await send({ event: 'error', data: { code: 'INTERNAL_ERROR', message: 'The upload could not be completed. Please try again.' } }); }
+      }
+    } finally { release(); clearInterval(heartbeat); watch?.dispose(); reply.raw.end(); }
   });
   app.post<{ Body: { source_path: string } }>('/api/rag/delete', { schema: { body: { type: 'object', additionalProperties: false, required: ['source_path'], properties: { source_path: sourcePathSchema } } } }, async (request) => service.delete(request.body.source_path));
   app.post<{ Body: { source_path: string; tag: string | null } }>('/api/rag/tag', { schema: { body: { type: 'object', additionalProperties: false, required: ['source_path', 'tag'], properties: { source_path: sourcePathSchema, tag: tagSchema } } } }, async (request) => service.tag(request.body.source_path, request.body.tag));
   app.post<{ Body: { source_path: string; event_date: string | null; date_kind?: string | null } }>('/api/rag/date', { schema: { body: { type: 'object', additionalProperties: false, required: ['source_path', 'event_date'], properties: { source_path: sourcePathSchema, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) } } } }, async (request) => service.setDate(request.body.source_path, request.body.event_date, request.body.date_kind));
-  app.post<{ Body: { question: string; top_k?: number; date_from?: string | null; date_to?: string | null; today?: string | null; infer_range?: unknown; session?: { summary?: string | null; turns: ChatSession['turns'] } } }>('/api/rag/chat', { schema: { body: { type: 'object', additionalProperties: false, required: ['question'], properties: { question: { type: 'string', minLength: 1, maxLength: 20_000 }, top_k: { type: 'integer', minimum: 1, maximum: 20 }, date_from: nullableTextSchema(10), date_to: nullableTextSchema(10), today: nullableTextSchema(10), infer_range: {}, session: sessionSchema(sessionLimits) } } } }, async (request, reply) => {
+  app.post<{ Body: { question: string; top_k?: number; date_from?: string | null; date_to?: string | null; today?: string | null; infer_range?: unknown; session?: { summary?: string | null; turns: ChatSession['turns'] } } }>('/api/rag/chat', { onRequest: limitRate(chatCounter, 'chat'), schema: { body: { type: 'object', additionalProperties: false, required: ['question'], properties: { question: { type: 'string', minLength: 1, maxLength: 20_000 }, top_k: { type: 'integer', minimum: 1, maximum: 20 }, date_from: nullableTextSchema(10), date_to: nullableTextSchema(10), today: nullableTextSchema(10), infer_range: {}, session: sessionSchema(sessionLimits) } } } }, async (request, reply) => {
     // A bad range is a normal 400, so parse it before the stream is opened.
     const range = parseDateRange(request.body.date_from, request.body.date_to);
     const ask = chatAsk(request.body.today, request.body.infer_range);
     const session: ChatSession | undefined = request.body.session ? { summary: request.body.session.summary ?? null, turns: request.body.session.turns } : undefined;
     // Checked before the stream opens, so it is a normal 400.
     if (session && sessionBytes(session) > sessionLimits.maxBytes) throw validationError(`session must be at most ${sessionLimits.maxBytes} bytes`);
-    reply.hijack(); reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
-    const abort = new AbortController(); reply.raw.on('close', () => abort.abort()); const heartbeat = setInterval(() => reply.raw.write(': heartbeat\n\n'), 15_000);
-    try { for await (const event of service.chatEvents(request.body.question, request.body.top_k, abort.signal, range, ask, session)) { await writeSse(reply.raw, `event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`); if (event.event === 'error') break; } } catch (error) { if (!abort.signal.aborted && !reply.raw.destroyed) { request.log.error({ err: error }, 'Chat stream failed'); await writeSse(reply.raw, 'event: error\ndata: {"code":"INTERNAL_ERROR","message":"The chat request could not be completed. Please try again."}\n\n'); } } finally { clearInterval(heartbeat); reply.raw.end(); }
+    // Only now, after every check that can fail with a normal 400, take a slot. A full pool is a normal 429.
+    const release = takeSlot(request, chatPool, 'chat_slots', requestLimits.chatBusyRetrySeconds);
+    let heartbeat: NodeJS.Timeout | undefined; let watch: ReturnType<typeof watchDisconnect> | undefined;
+    try {
+      reply.hijack(); reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
+      const active = watch = watchDisconnect(reply.raw);
+      const write = abortSafeWriter(reply.raw, active.signal);
+      const send = (text: string) => write(text);
+      heartbeat = setInterval(() => { void write(': heartbeat\n\n'); }, 15_000);
+      try {
+        for await (const event of service.chatEvents(request.body.question, request.body.top_k, active.signal, range, ask, session)) { await send(`event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`); if (event.event === 'error' || active.signal.aborted) break; }
+      } catch (error) {
+        if (!active.signal.aborted && !reply.raw.destroyed) { request.log.error({ err: error }, 'Chat stream failed'); await send('event: error\ndata: {"code":"INTERNAL_ERROR","message":"The chat request could not be completed. Please try again."}\n\n'); }
+      }
+    } finally { release(); clearInterval(heartbeat); watch?.dispose(); reply.raw.end(); }
   });
   app.post<{ Body: { jsonrpc: string; id?: string | number | null; method: string; params?: Record<string, unknown> } }>('/mcp', { schema: { body: { type: 'object', additionalProperties: false, required: ['jsonrpc', 'method'], properties: { jsonrpc: { const: '2.0' }, id: {}, method: { type: 'string', minLength: 1 }, params: { type: 'object' } } } } }, async (request, reply) => {
     const body = request.body;
@@ -191,18 +237,23 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
     if (body.method === 'ping') return { jsonrpc: '2.0', id: body.id, result: {} };
     if (body.method === 'initialize') return { jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'rag-knowledge-base', version: '1.0.0' } } };
     if (body.method === 'tools/call') {
-      let watch: ReturnType<typeof watchDisconnect> | undefined;
+      let watch: ReturnType<typeof watchDisconnect> | undefined; let release: (() => void) | undefined;
       try {
+        // Counted on arrival, so an unknown tool or bad arguments use budget too.
+        spendBudget(request, mcpCounter, 'mcp');
         const name = body.params?.name; if (typeof name !== 'string' || !Object.hasOwn(toolDefinitions, name)) throw validationError(`Unknown tool: ${typeof name === 'string' ? name : ''}`);
         const args = parseMcpArguments(name as ToolName, body.params?.arguments); let result: unknown;
+        if (name === 'search_knowledge_base') release = takeSlot(request, chatPool, 'chat_slots', requestLimits.chatBusyRetrySeconds);
+        if (name === 'ingest_document') release = takeSlot(request, ingestPool, 'ingest_slots', requestLimits.ingestBusyRetrySeconds);
         if (name === 'search_knowledge_base' || name === 'ingest_document') watch = watchDisconnect(reply.raw);
         switch (name as ToolName) { case 'search_knowledge_base': result = await service.chat(args.question as string, args.top_k as number | undefined, watch?.signal, parseDateRange(args.date_from, args.date_to), chatAsk(args.today, args.infer_range)); break; case 'ingest_document': result = await service.ingest(args as unknown as Parameters<RagService['ingest']>[0], watch?.signal); break; case 'set_document_date': result = await service.setDate(args.source_path as string, args.event_date as string | null, args.date_kind); break; case 'set_document_tag': result = await service.tag(args.source_path as string, args.tag as string | null); break; case 'delete_document': result = await service.delete(args.source_path as string); break; }
         return { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify(result) }], isError: false } };
       } catch (error) {
         const content: Array<{ type: 'text'; text: string }> = [{ type: 'text', text: error instanceof Error ? error.message : String(error) }];
+        if (error instanceof RateLimitError) content.push({ type: 'text', text: JSON.stringify({ code: error.code, retry_after_seconds: error.retryAfterSeconds }) });
         if (error instanceof IngestStageError) { const { code, stage, retryable, attempts } = toIngestFailure(error, ''); content.push({ type: 'text', text: JSON.stringify({ code, stage, retryable, ...(attempts === undefined ? {} : { attempts }) }) }); }
         return { jsonrpc: '2.0', id: body.id, result: { content, isError: true } };
-      } finally { watch?.dispose(); }
+      } finally { release?.(); watch?.dispose(); }
     }
     reply.code(404); return { jsonrpc: '2.0', id: body.id, error: { code: -32601, message: 'Method not found' } };
   });
