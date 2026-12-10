@@ -724,7 +724,9 @@ export default function App() {
       if (e.busySeconds !== undefined) {
         // Refused before any answer: say so in the bubble, give the question back if the box is still empty, and keep it out of memory.
         applyMessages((m) => m.map((message) => message.id === assistantId ? { ...message, text: busyMessage(e.busySeconds!) } : message));
+        // "Search all dates" never cleared the box, so it has nothing to give back.
         if (!allDates && questionRef.current?.value === '') setQuestion(q);
+        setError(null); // an older failure banner must not sit next to the busy bubble
         return;
       }
       applyMessages((m) => m.map((message) => message.id === assistantId ? {

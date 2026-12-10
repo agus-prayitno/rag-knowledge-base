@@ -169,6 +169,35 @@ describe('stream slots', () => {
     await app.close();
   });
 
+  it('answers an oversized ingest with 413, not 429, while the ingest pool is full (AC-8)', async () => {
+    const s = stub();
+    let release!: () => void;
+    s.raw.batch.mockImplementationOnce(() => new Promise((resolve) => { release = () => resolve({ succeeded: [], failed: [], has_failures: false }); }));
+    const app = build(s, { ingestSlots: 1, ingestPerWindow: 100 });
+    const first = app.inject({ method: 'POST', url: '/api/rag/ingest', payload: { files: [file] } });
+    await vi.waitFor(() => expect(s.raw.batch).toHaveBeenCalled());
+    const small = await app.inject({ method: 'POST', url: '/api/rag/ingest', payload: { files: [file] } });
+    expect(small.statusCode).toBe(429); // the pool really is full
+    const tooMany = Array.from({ length: 51 }, (_, i) => ({ source_path: `f${i}.md`, content: 'x' }));
+    for (const url of ['/api/rag/ingest', '/api/rag/ingest/stream']) {
+      const res = await app.inject({ method: 'POST', url, payload: { files: tooMany } });
+      expect(res.statusCode).toBe(413);
+      expect(res.json().error.code).toBe('LIMIT_EXCEEDED');
+    }
+    release(); await first;
+    await app.close();
+  });
+
+  it('keys the budget on the last forwarded address, so a prefix a caller adds changes nothing', async () => {
+    const s = stub(); s.open();
+    const app = build(s, { chatPerWindow: 2 });
+    const viaProxy = (header: string) => chat(app, { headers: { 'x-forwarded-for': header } });
+    expect((await viaProxy('9.9.9.9, 1.1.1.1')).statusCode).toBe(200);
+    expect((await viaProxy('9.9.9.9, 1.1.1.1')).statusCode).toBe(200);
+    expect((await viaProxy('8.8.8.8, 1.1.1.1')).statusCode).toBe(429);
+    await app.close();
+  });
+
   it('frees the chat slot when the client disconnects mid stream', async () => {
     const s = stub();
     const app = build(s, { chatSlots: 1 });

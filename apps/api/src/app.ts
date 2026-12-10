@@ -124,7 +124,7 @@ const sessionSchema = (limits: ChatSessionLimits) => ({
 
 export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.ProcessEnv = process.env, sessionLimits: ChatSessionLimits = { maxBytes: DEFAULT_SESSION_MAX_BYTES, maxTurns: DEFAULT_SESSION_MAX_TURNS, idleMinutes: DEFAULT_SESSION_IDLE_MINUTES }, requestLimits: RequestLimits = DEFAULT_REQUEST_LIMITS) {
   // Trust exactly one hop (the Ingress): `request.ip` is the address that proxy appended to `X-Forwarded-For`, so a value a caller adds in front is ignored.
-  // A direct call has no header and uses the socket address. (A hop count of 1 did not behave this way in the Fastify version in use, so a function is used.)
+  // A direct call has no header and uses the socket address. Side effect: `request.host` and `request.protocol` also honor `X-Forwarded-Host` and `X-Forwarded-Proto` from that proxy (nothing reads them today). (A hop count of 1 did not behave this way in the Fastify version in use, so a function is used.)
   const app = Fastify({ logger: true, bodyLimit: 5_100_000, trustProxy: (_address, hop) => hop < 1 });
   const windowMs = requestLimits.windowSeconds * 1000;
   const chatCounter = new FixedWindowCounter(requestLimits.chatPerWindow, windowMs);
@@ -175,7 +175,7 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
   app.get('/api/rag/health', async () => ({ status: 'ok', embeddingConfigured: Boolean(process.env.GEMINI_API_KEY) }));
   app.get('/api/rag/config', async (): Promise<PublicConfig> => ({ jiraBaseUrl: jiraBaseUrlFromEnv(env), chatSession: { maxBytes: sessionLimits.maxBytes, maxTurns: sessionLimits.maxTurns, idleMinutes: sessionLimits.idleMinutes } }));
   app.get('/api/rag/documents', async () => ({ documents: await service.documents() }));
-  app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest', ingestRoute, async (request, reply) => { const release = takeSlot(request, ingestPool, 'ingest_slots', requestLimits.ingestBusyRetrySeconds); const watch = watchDisconnect(reply.raw); try { const result = await service.batch(request.body.files as Parameters<RagService['batch']>[0], watch.signal); reply.code(result.has_failures ? 207 : 200); return result; } finally { release(); watch.dispose(); } });
+  app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest', ingestRoute, async (request, reply) => { const release = takeSlot(request, ingestPool, 'ingest_slots', requestLimits.ingestBusyRetrySeconds); let watch: ReturnType<typeof watchDisconnect> | undefined; try { watch = watchDisconnect(reply.raw); const result = await service.batch(request.body.files as Parameters<RagService['batch']>[0], watch.signal); reply.code(result.has_failures ? 207 : 200); return result; } finally { release(); watch?.dispose(); } });
   app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest/stream', ingestRoute, async (request, reply) => {
     // The body is already validated, so a bad request got its normal 400 before this point. A full pool is a normal 429, still before the hijack.
     const release = takeSlot(request, ingestPool, 'ingest_slots', requestLimits.ingestBusyRetrySeconds);
@@ -214,12 +214,11 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
       reply.hijack(); reply.raw.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache' });
       const active = watch = watchDisconnect(reply.raw);
       const write = abortSafeWriter(reply.raw, active.signal);
-      const send = (text: string) => write(text);
       heartbeat = setInterval(() => { void write(': heartbeat\n\n'); }, 15_000);
       try {
-        for await (const event of service.chatEvents(request.body.question, request.body.top_k, active.signal, range, ask, session)) { await send(`event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`); if (event.event === 'error' || active.signal.aborted) break; }
+        for await (const event of service.chatEvents(request.body.question, request.body.top_k, active.signal, range, ask, session)) { await write(`event: ${event.event}\ndata: ${JSON.stringify(event.data)}\n\n`); if (event.event === 'error' || active.signal.aborted) break; }
       } catch (error) {
-        if (!active.signal.aborted && !reply.raw.destroyed) { request.log.error({ err: error }, 'Chat stream failed'); await send('event: error\ndata: {"code":"INTERNAL_ERROR","message":"The chat request could not be completed. Please try again."}\n\n'); }
+        if (!active.signal.aborted && !reply.raw.destroyed) { request.log.error({ err: error }, 'Chat stream failed'); await write('event: error\ndata: {"code":"INTERNAL_ERROR","message":"The chat request could not be completed. Please try again."}\n\n'); }
       }
     } finally { release(); clearInterval(heartbeat); watch?.dispose(); reply.raw.end(); }
   });
