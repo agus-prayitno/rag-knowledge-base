@@ -6,6 +6,7 @@ import {
   SESSION_KEEP_TURNS,
   FileIdentityResolver,
   chunkText,
+  normalizeDocumentText,
   deriveTag,
   describeLimitViolation,
   fileBytesViolation,
@@ -15,6 +16,7 @@ import {
   describeEmptyQuestionRange,
   describeEmptyRange,
   normalizeTag,
+  notFoundError,
   parseDateKind,
   parseEventDate,
   parseQuestionRange,
@@ -31,6 +33,7 @@ import {
   type DateRange,
   type DeleteFileResult,
   type DocumentSummary,
+  type DocumentText,
   type IngestCommandRequest,
   type IngestFailure,
   type IngestFileResult,
@@ -597,7 +600,8 @@ export class RagService {
         ? { tag: 'keep', fallback: derived === null ? null : normalizeTag(derived) }
         : { tag: 'set', value: request.tag === null ? null : normalizeTag(request.tag) };
       fileId = identity.file_id;
-      const chunks = chunkText(request.content).chunks;
+      const text = normalizeDocumentText(request.content);
+      const chunks = chunkText(text).chunks;
       total = chunks.length;
       const chunksOver = fileChunksViolation(total);
       if (chunksOver) { limit = chunksOver.limit; throw limitExceededError(describeLimitViolation(chunksOver)); }
@@ -640,10 +644,12 @@ export class RagService {
         source_name: identity.source_name,
         content_size: Buffer.byteLength(request.content),
         embedding_model: this.embedder.model,
+        char_start: chunk.start,
+        char_end: chunk.end,
       })));
 
       stage = 'store';
-      const saved = await this.repo.replace(points, dateUpdate, tagUpdate);
+      const saved = await this.repo.replace(points, dateUpdate, tagUpdate, text);
       finish('ok');
       return { ...identity, chunk_count: chunks.length, updated_at: new Date().toISOString(), tag: saved.tag, event_date: saved.event_date, date_kind: saved.date_kind, reused_chunks: reused };
     } catch (error) {
@@ -703,6 +709,15 @@ export class RagService {
     const deletedChunks = await this.repo.delete(identity.file_id);
     if (!deletedChunks) throw validationError('No document found for path');
     return { file_id: identity.file_id, source_path: identity.source_path, deleted_chunks: deletedChunks };
+  }
+
+  /** One stored document with its text and chunk ranges. An unknown path is NOT_FOUND. */
+  async document(path: string): Promise<DocumentText> {
+    if (!path.trim()) throw validationError('source_path must be a non-empty string');
+    const identity = await new FileIdentityResolver().resolve(path);
+    const found = await this.repo.document(identity.file_id);
+    if (!found) throw notFoundError('No document found for path');
+    return found;
   }
 
   async tag(path: string, tag: string | null): Promise<SetTagResult> {

@@ -228,7 +228,7 @@ describe('MCP date tools', () => {
     const { app } = setup();
     const list = (await app.inject({ method: 'POST', url: '/mcp', payload: { jsonrpc: '2.0', id: 1, method: 'tools/list' } })).json().result.tools;
     const byName = Object.fromEntries(list.map((tool: { name: string }) => [tool.name, tool]));
-    expect(Object.keys(byName)).toEqual(['search_knowledge_base', 'ingest_document', 'set_document_tag', 'set_document_date', 'delete_document']);
+    expect(Object.keys(byName)).toEqual(['search_knowledge_base', 'ingest_document', 'set_document_tag', 'set_document_date', 'delete_document', 'get_document']);
     expect(Object.keys(byName.search_knowledge_base.inputSchema.properties)).toEqual(expect.arrayContaining(['date_from', 'date_to']));
     expect(Object.keys(byName.ingest_document.inputSchema.properties)).toEqual(expect.arrayContaining(['event_date', 'date_kind']));
   });

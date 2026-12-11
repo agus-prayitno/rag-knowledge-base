@@ -81,7 +81,7 @@ describe('a conversation survives a reload (AC-1, AC-2, AC-3)', () => {
     expect(again.view.getByText('second answer')).toBeTruthy();
     expect(again.view.getByText('Searched as: second, rewritten')).toBeTruthy();
     expect(again.view.getByText('Reset conversation')).toBeTruthy();
-    expect(again.view.getAllByText(/source chunk #0/)).toHaveLength(2);
+    expect(again.view.getAllByText(/chunk #0/)).toHaveLength(2);
 
     again.ask('third');
     await again.waitFor(() => expect(again.view.getByText('third answer')).toBeTruthy());

@@ -29,9 +29,16 @@ const toolDefinitions = {
   set_document_tag: { description: 'Set or remove a document tag.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path', 'tag'], properties: { source_path: sourcePathSchema, tag: tagSchema } } },
   set_document_date: { description: 'Set or clear the closure or occurrence date of a document.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path', 'event_date'], properties: { source_path: sourcePathSchema, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) } } },
   delete_document: { description: 'Delete a document and all its chunks.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path'], properties: { source_path: sourcePathSchema } } },
+  get_document: { description: 'Read the full stored text and metadata of one document by source_path. Line endings are LF. Fails with TEXT_NOT_STORED when the document was ingested before text was stored.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path'], properties: { source_path: sourcePathSchema } } },
 } as const;
 const tools = Object.entries(toolDefinitions).map(([name, definition]) => ({ name, ...definition }));
 type ToolName = keyof typeof toolDefinitions;
+
+/** Thrown by the MCP `get_document` handler only: REST answers the same case with 200 and `has_text: false`. */
+class TextNotStoredError extends Error {
+  readonly code = 'TEXT_NOT_STORED';
+  constructor(path: string) { super(`The text of ${path} is not stored. Re ingest the file to read it.`); }
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> { return Boolean(value) && typeof value === 'object' && !Array.isArray(value); }
 function requireString(value: unknown, name: string): string { if (typeof value !== 'string' || !value.trim()) throw validationError(`${name} must be a non-empty string`); return value; }
@@ -66,6 +73,7 @@ function parseMcpArguments(name: ToolName, args: unknown): Record<string, unknow
       if (!Object.hasOwn(args, 'tag') || (args.tag !== null && typeof args.tag !== 'string')) throw validationError('tag must be a string or null');
       return args;
     case 'delete_document':
+    case 'get_document':
       rejectUnexpectedArguments(args, ['source_path']); requireString(args.source_path, 'source_path'); return args;
   }
 }
@@ -175,6 +183,10 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
   app.get('/api/rag/health', async () => ({ status: 'ok', embeddingConfigured: Boolean(process.env.GEMINI_API_KEY) }));
   app.get('/api/rag/config', async (): Promise<PublicConfig> => ({ jiraBaseUrl: jiraBaseUrlFromEnv(env), chatSession: { maxBytes: sessionLimits.maxBytes, maxTurns: sessionLimits.maxTurns, idleMinutes: sessionLimits.idleMinutes } }));
   app.get('/api/rag/documents', async () => ({ documents: await service.documents() }));
+  // Never limited and never given a slot, like the listing. The text is not cached, so a Back navigation cannot show a version from before a re ingest.
+  app.get<{ Querystring: { source_path: string } }>('/api/rag/document', { // Ajv would silently drop an unknown parameter, so refuse it before validation.
+    preValidation: async (request) => { for (const key of Object.keys(request.query as object)) if (key !== 'source_path') throw validationError(`Unexpected parameter: ${key}`); },
+    schema: { querystring: { type: 'object', additionalProperties: false, required: ['source_path'], properties: { source_path: sourcePathSchema } } } }, async (request, reply) => { reply.header('Cache-Control', 'no-store'); return service.document(request.query.source_path); });
   app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest', ingestRoute, async (request, reply) => { const release = takeSlot(request, ingestPool, 'ingest_slots', requestLimits.ingestBusyRetrySeconds); let watch: ReturnType<typeof watchDisconnect> | undefined; try { watch = watchDisconnect(reply.raw); const result = await service.batch(request.body.files as Parameters<RagService['batch']>[0], watch.signal); reply.code(result.has_failures ? 207 : 200); return result; } finally { release(); watch?.dispose(); } });
   app.post<{ Body: { files: unknown[] } }>('/api/rag/ingest/stream', ingestRoute, async (request, reply) => {
     // The body is already validated, so a bad request got its normal 400 before this point. A full pool is a normal 429, still before the hijack.
@@ -245,10 +257,11 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
         if (name === 'search_knowledge_base') release = takeSlot(request, chatPool, 'chat_slots', requestLimits.chatBusyRetrySeconds);
         if (name === 'ingest_document') release = takeSlot(request, ingestPool, 'ingest_slots', requestLimits.ingestBusyRetrySeconds);
         if (name === 'search_knowledge_base' || name === 'ingest_document') watch = watchDisconnect(reply.raw);
-        switch (name as ToolName) { case 'search_knowledge_base': result = await service.chat(args.question as string, args.top_k as number | undefined, watch?.signal, parseDateRange(args.date_from, args.date_to), chatAsk(args.today, args.infer_range)); break; case 'ingest_document': result = await service.ingest(args as unknown as Parameters<RagService['ingest']>[0], watch?.signal); break; case 'set_document_date': result = await service.setDate(args.source_path as string, args.event_date as string | null, args.date_kind); break; case 'set_document_tag': result = await service.tag(args.source_path as string, args.tag as string | null); break; case 'delete_document': result = await service.delete(args.source_path as string); break; }
+        switch (name as ToolName) { case 'search_knowledge_base': result = await service.chat(args.question as string, args.top_k as number | undefined, watch?.signal, parseDateRange(args.date_from, args.date_to), chatAsk(args.today, args.infer_range)); break; case 'ingest_document': result = await service.ingest(args as unknown as Parameters<RagService['ingest']>[0], watch?.signal); break; case 'set_document_date': result = await service.setDate(args.source_path as string, args.event_date as string | null, args.date_kind); break; case 'set_document_tag': result = await service.tag(args.source_path as string, args.tag as string | null); break; case 'delete_document': result = await service.delete(args.source_path as string); break; case 'get_document': { const { chunks: _chunks, ...document } = await service.document(args.source_path as string); if (!document.has_text) throw new TextNotStoredError(document.source_path); result = document; break; } }
         return { jsonrpc: '2.0', id: body.id, result: { content: [{ type: 'text', text: JSON.stringify(result) }], isError: false } };
       } catch (error) {
         const content: Array<{ type: 'text'; text: string }> = [{ type: 'text', text: error instanceof Error ? error.message : String(error) }];
+        if (error instanceof TextNotStoredError) content.push({ type: 'text', text: JSON.stringify({ code: error.code }) });
         if (error instanceof RateLimitError) content.push({ type: 'text', text: JSON.stringify({ code: error.code, retry_after_seconds: error.retryAfterSeconds }) });
         if (error instanceof IngestStageError) { const { code, stage, retryable, attempts } = toIngestFailure(error, ''); content.push({ type: 'text', text: JSON.stringify({ code, stage, retryable, ...(attempts === undefined ? {} : { attempts }) }) }); }
         return { jsonrpc: '2.0', id: body.id, result: { content, isError: true } };

@@ -1,18 +1,20 @@
 import { Fragment, useState, useRef, useEffect, type ReactNode } from 'react';
 import { readSse } from './sse.js';
+import { DocumentDialog, type ViewerState } from './DocumentDialog.js';
+import { documentHash, isChunkNumber, parseDocumentHash } from './document-link.js';
 import {
   EMPTY_SESSION, applyLoadCleanup, browserStorage, clearConversation, formatIdle, loadChat, saveConversation, saveDraft,
   type ChatMessage, type ChatNotice, type ChatSource,
 } from './chat-store.js';
 import {
   Send, Loader2, FileText, MessageSquare, Trash2, FilePlus2, BookOpen, Sparkles,
-  Tag, Search, X, FolderOpen, AlertTriangle, CalendarDays, RotateCcw,
+  Tag, Search, X, FolderOpen, AlertTriangle, CalendarDays, RotateCcw, Eye,
 } from 'lucide-react';
 import {
   DEFAULT_SESSION_IDLE_MINUTES, DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, MAX_TURN_ANSWER_CHARS, MAX_TURN_QUESTION_CHARS, MAX_TURN_SOURCE_PATHS,
   INGEST_MAX_CHUNKS_PER_FILE, INGEST_MAX_FILE_BYTES,
   chunkText, describeLimitViolation, describeRange, fileBytesViolation, fileChunksViolation, fitSession, formatDateLabel, isFollowUp, planIngestGroups, utf8ByteLength,
-  type ChatSession, type DateKind, type PublicConfig, type QuestionRange,
+  type ChatSession, type DateKind, type DocumentText, type PublicConfig, type QuestionRange,
 } from '@rag/domain';
 
 interface DocumentRow {
@@ -24,6 +26,8 @@ interface DocumentRow {
   tag: string | null;
   event_date: string | null;
   date_kind: DateKind | null;
+  /** False for a document ingested before its text was stored. */
+  has_text?: boolean;
 }
 
 type KindChoice = '' | DateKind;
@@ -457,6 +461,65 @@ export default function App() {
     return () => clearInterval(id);
   }, [anyWait]);
 
+  // The document dialog. `viewerEpoch` makes the newest open win, the same way Reset does for chat.
+  const [viewer, setViewer] = useState<ViewerState | null>(null);
+  const viewerRef = useRef<ViewerState | null>(null);
+  const viewerEpoch = useRef(0);
+  const openerRef = useRef<HTMLElement | null>(null);
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const showViewer = (next: ViewerState | null) => { viewerRef.current = next; setViewer(next); };
+  /** Reads the document for the dialog already showing `path` (or opens it). Only the newest call may change the screen. */
+  const loadDocument = (path: string, chunk: number | undefined, passageRequested: boolean) => {
+    const epoch = ++viewerEpoch.current;
+    showViewer({ path, chunk, passageRequested, phase: 'loading' });
+    callApi<DocumentText>(`document?source_path=${encodeURIComponent(path)}`).then(
+      (doc) => { if (epoch === viewerEpoch.current) showViewer({ path, chunk, passageRequested, phase: 'ready', doc }); },
+      (err: Error & { code?: string }) => {
+        if (epoch !== viewerEpoch.current) return;
+        showViewer(err.code === 'NOT_FOUND' ? { path, chunk, passageRequested, phase: 'not_found' } : { path, chunk, passageRequested, phase: 'error', message: err.message });
+      },
+    );
+  };
+  /** Opens a document from inside the app. One history entry is added, however many documents are opened in a row. */
+  const openDocument = (path: string, chunk?: number, opener?: HTMLElement | null) => {
+    const wanted = isChunkNumber(chunk) ? chunk : undefined;
+    if (!viewerRef.current) openerRef.current = opener ?? null;
+    if (window.history.state?.ragDoc) window.history.replaceState({ ragDoc: true }, '', documentHash(path, wanted));
+    else window.history.pushState({ ragDoc: true }, '', documentHash(path, wanted));
+    loadDocument(path, wanted, wanted !== undefined);
+  };
+  const closeDocument = () => {
+    if (!viewerRef.current) return;
+    viewerEpoch.current++;
+    showViewer(null);
+    if (window.history.state?.ragDoc) window.history.back();
+    else window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  };
+  /** The address bar is the truth for a loaded link, Back, and a pasted link in an open tab. */
+  const syncFromHash = () => {
+    const link = parseDocumentHash(window.location.hash);
+    if (!link) { if (viewerRef.current) { viewerEpoch.current++; showViewer(null); } return; }
+    const current = viewerRef.current;
+    // A bad chunk and no chunk both leave `chunk` undefined, so whether a passage was asked for must match too.
+    const passageRequested = link.chunk !== undefined || link.badChunk;
+    if (current && current.path === link.path && current.chunk === link.chunk && current.passageRequested === passageRequested) return;
+    loadDocument(link.path, link.chunk, passageRequested);
+  };
+  useEffect(() => {
+    syncFromHash();
+    window.addEventListener('popstate', syncFromHash);
+    window.addEventListener('hashchange', syncFromHash);
+    return () => { window.removeEventListener('popstate', syncFromHash); window.removeEventListener('hashchange', syncFromHash); };
+    // The handlers read refs and stable setters only, so one subscription for the page's life is enough.
+  }, []);
+  // When the dialog closes by any route, focus goes back to what opened it (or the main heading for a loaded link).
+  const viewerOpen = viewer !== null;
+  const wasOpen = useRef(false);
+  useEffect(() => {
+    if (wasOpen.current && !viewerOpen) { (openerRef.current?.isConnected ? openerRef.current : headingRef.current)?.focus(); openerRef.current = null; }
+    wasOpen.current = viewerOpen;
+  }, [viewerOpen]);
+
   // Leaving the page cancels a running upload; the server stops embedding when the request closes.
   useEffect(() => () => { ingestAbortRef.current?.abort(); }, []);
 
@@ -761,7 +824,7 @@ export default function App() {
             <BookOpen size={18} />
           </div>
           <div>
-            <h1 className="text-lg font-semibold tracking-tight">RAG Knowledge Base</h1>
+            <h1 ref={headingRef} tabIndex={-1} className="text-lg font-semibold tracking-tight">RAG Knowledge Base</h1>
             <p className="text-xs text-stone-500">Ingest markdown or text, then ask questions</p>
           </div>
           <div className="ml-auto flex items-center gap-2 text-xs">
@@ -903,6 +966,7 @@ export default function App() {
                     <p className="text-xs text-stone-400">
                       {doc.chunk_count} chunks · {new Date(doc.updated_at).toLocaleDateString()}
                     </p>
+                    {doc.has_text === false && <p className="doc-reingest">Re ingest to view</p>}
                     {editingId === doc.file_id ? (
                       <TagEditor
                         doc={doc}
@@ -919,6 +983,9 @@ export default function App() {
                       <DatePill doc={doc} onEdit={() => setEditingDateId(doc.file_id)} />
                     )}
                   </div>
+                  <button type="button" className="doc-view" aria-label={`View ${doc.source_name}`} title={`View ${doc.source_name}`} onClick={(e) => openDocument(doc.source_path, undefined, e.currentTarget)}>
+                    <Eye size={14} />
+                  </button>
                   <button
                     onClick={() => handleDelete(doc)}
                     className="opacity-0 group-hover:opacity-100 p-1.5 rounded-md text-stone-400 hover:text-red-600 hover:bg-red-50 transition-all"
@@ -981,7 +1048,9 @@ export default function App() {
                     <div className="mt-3 pt-3 border-t border-stone-300/50 space-y-1">
                       {m.sources.map((s, j) => (
                         <p key={j} className="text-[11px] text-stone-500 truncate">
-                          source chunk #{s.chunk_index} · {(s.similarity * 100).toFixed(0)}% match{s.event_date ? ` · ${formatDateLabel(s.event_date, s.date_kind)}` : ''}
+                          {s.source_path
+                            ? <button type="button" className="source-link" title={s.source_path} onClick={(e) => openDocument(s.source_path!, s.chunk_index, e.currentTarget)}>{s.source_path.split('/').at(-1) || s.source_path}</button>
+                            : 'source'} chunk #{s.chunk_index} · {(s.similarity * 100).toFixed(0)}% match{s.event_date ? ` · ${formatDateLabel(s.event_date, s.date_kind)}` : ''}
                         </p>
                       ))}
                     </div>
@@ -1034,6 +1103,7 @@ export default function App() {
           </div>
         </section>
       </main>
+      {viewer && <DocumentDialog state={viewer} onClose={closeDocument} onRetry={() => loadDocument(viewer.path, viewer.chunk, viewer.passageRequested)} />}
     </div>
   );
 }

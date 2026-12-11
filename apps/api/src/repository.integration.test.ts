@@ -29,7 +29,7 @@ suite('PostgreSQL pgvector repository', () => {
     pool = new Pool({ connectionString: url.toString() });
     // Run every migration twice: the runner has no history ledger, so each file must be safe to rerun.
     for (let run = 0; run < 2; run++) {
-      for (const file of ['001_rag.sql', '002_document_dates.sql', '003_chunk_reuse.sql']) {
+      for (const file of ['001_rag.sql', '002_document_dates.sql', '003_chunk_reuse.sql', '004_document_text.sql']) {
         await pool.query(await readFile(fileURLToPath(new URL(`../../../migrations/${file}`, import.meta.url)), 'utf8'));
       }
     }
@@ -112,6 +112,20 @@ suite('PostgreSQL pgvector repository', () => {
     expect((await repo.findEmbeddings(['hash-r'], 'gemini-embedding-2')).size).toBe(0);
     await pool.query(await readFile(fileURLToPath(new URL('../../../migrations/003_chunk_reuse.sql', import.meta.url)), 'utf8'));
     expect((await repo.findEmbeddings(['hash-r'], 'gemini-embedding-2')).size).toBe(1);
+  });
+
+  it('stores the text with its chunk ranges and reads them back in one statement (AC-5, AC-15)', async () => {
+    const text = 'alpha beta\ngamma';
+    await repo.replace([point({ point_id: 't1', file_id: 'txt', source_path: 'test/t.md', content_size: 16, char_start: 0, char_end: 10 }), point({ point_id: 't2', file_id: 'txt', source_path: 'test/t.md', chunk_index: 1, content_hash: 'hash-t2', text: 'gamma', char_start: 11, char_end: 16, embedding: unitVector(2) })], undefined, undefined, text);
+    const doc = await repo.document('txt');
+    expect(doc).toMatchObject({ has_text: true, content: text, size_bytes: 16, chunks: [{ chunk_index: 0, char_start: 0, char_end: 10 }, { chunk_index: 1, char_start: 11, char_end: 16 }] });
+    expect((await repo.documents()).find((row) => row.file_id === 'txt')).toMatchObject({ has_text: true });
+    expect('content' in (await repo.documents())[0]).toBe(false);
+    // A document written without text (the old way) reads as no text and no ranges.
+    await repo.replace([point({ point_id: 'old1', file_id: 'old', source_path: 'test/old.md' })]);
+    expect(await repo.document('old')).toMatchObject({ has_text: false, content: null, chunks: [] });
+    expect(await repo.document('missing')).toBeUndefined();
+    await expect(pool.query("update rag_chunks set char_start = 5, char_end = 5 where point_id = 't1'")).rejects.toThrow();
   });
 
   it('rejects vectors with a dimension different from the index', async () => {

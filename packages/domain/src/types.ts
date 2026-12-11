@@ -2,7 +2,11 @@ import type { QuestionRange } from './question-range.js';
 export type DateKind = 'closed' | 'occurred';
 export interface IngestCommandRequest { content: string; source_path: string; source_name?: string; tag?: string | null; event_date?: string | null; date_kind?: string | null }
 export interface IngestFileResult { file_id:string; source_path:string; source_name:string; chunk_count:number; updated_at:string; tag:string|null; event_date:string|null; date_kind:DateKind|null; reused_chunks?:number }
-export type DocumentSummary = IngestFileResult;
+/** One row of the document library. Never carries the text. */
+export interface DocumentSummary { file_id:string; source_path:string; source_name:string; chunk_count:number; updated_at:string; tag:string|null; event_date:string|null; date_kind:DateKind|null; has_text:boolean }
+export interface DocumentChunkRange { chunk_index:number; char_start:number; char_end:number }
+/** One stored document with its text. `content` is null and `chunks` empty when it was ingested before the text was stored. */
+export interface DocumentText extends DocumentSummary { size_bytes:number; content:string|null; chunks:DocumentChunkRange[] }
 export interface DeleteFileResult { file_id:string; source_path:string; deleted_chunks:number }
 export interface SetDateResult { file_id:string; source_path:string; event_date:string|null; date_kind:DateKind|null }
 export interface SetTagResult { file_id:string|null; source_path:string; tag:string|null }
