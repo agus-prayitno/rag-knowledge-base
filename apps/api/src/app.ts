@@ -16,7 +16,7 @@ const tagSchema = { anyOf: [{ type: 'string', maxLength: 64 }, { type: 'null' }]
 const nullableTextSchema = (maxLength: number) => ({ type: ['string', 'null'], maxLength }) as const;
 const ingestFileSchema = {
   type: 'object', additionalProperties: false, required: ['source_path', 'content'],
-  properties: { source_path: sourcePathSchema, source_name: { type: 'string', minLength: 1, maxLength: 255 }, content: { type: 'string' }, tag: { ...tagSchema, description: 'Omit to keep the stored tag; null clears it' }, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) },
+  properties: { source_path: sourcePathSchema, source_name: { type: 'string', minLength: 1, maxLength: 255 }, content: { type: 'string' }, tag: { ...tagSchema, description: 'Omit to keep the stored tag; null clears it' }, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32), expected_text_hash: { type: 'string', pattern: '^[0-9a-f]{64}$', description: 'Save only if the stored text still has this text_hash (from get_document); otherwise fails with EDIT_CONFLICT' } },
 } as const;
 
 const ingestBodySchema = { type: 'object', additionalProperties: false, required: ['files'], properties: { files: { type: 'array', minItems: 1, items: ingestFileSchema } } } as const;
@@ -25,11 +25,11 @@ const INGEST_ROUTES: readonly string[] = ['/api/rag/ingest', '/api/rag/ingest/st
 
 const toolDefinitions = {
   search_knowledge_base: { description: 'Search the knowledge base and return retrieved excerpts.', inputSchema: { type: 'object', additionalProperties: false, required: ['question'], properties: { question: { type: 'string', minLength: 1, maxLength: 20_000 }, top_k: { type: 'integer', minimum: 1, maximum: 20 }, date_from: nullableTextSchema(10), date_to: nullableTextSchema(10), today: nullableTextSchema(10), infer_range: { type: 'boolean' } } } },
-  ingest_document: { description: `Ingest a Markdown or plain-text document (up to ${INGEST_MAX_FILE_BYTES / 1_048_576} MiB of UTF-8 content and ${INGEST_MAX_CHUNKS_PER_FILE.toLocaleString('en-US')} chunks). Omit tag to keep the stored tag; send null to clear it.`, inputSchema: ingestFileSchema },
+  ingest_document: { description: `Ingest a Markdown or plain-text document (up to ${INGEST_MAX_FILE_BYTES / 1_048_576} MiB of UTF-8 content and ${INGEST_MAX_CHUNKS_PER_FILE.toLocaleString('en-US')} chunks). Omit tag to keep the stored tag; send null to clear it. Pass expected_text_hash (the text_hash from get_document) to save an edit only if nobody changed the text meanwhile; otherwise it fails with EDIT_CONFLICT and nothing is stored.`, inputSchema: ingestFileSchema },
   set_document_tag: { description: 'Set or remove a document tag.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path', 'tag'], properties: { source_path: sourcePathSchema, tag: tagSchema } } },
   set_document_date: { description: 'Set or clear the closure or occurrence date of a document.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path', 'event_date'], properties: { source_path: sourcePathSchema, event_date: nullableTextSchema(32), date_kind: nullableTextSchema(32) } } },
   delete_document: { description: 'Delete a document and all its chunks.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path'], properties: { source_path: sourcePathSchema } } },
-  get_document: { description: 'Read the full stored text and metadata of one document by source_path. Line endings are LF. Fails with TEXT_NOT_STORED when the document was ingested before text was stored.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path'], properties: { source_path: sourcePathSchema } } },
+  get_document: { description: 'Read the full stored text and metadata of one document by source_path. Line endings are LF. Carries text_hash, the fingerprint to pass as expected_text_hash when saving an edit. Fails with TEXT_NOT_STORED when the document was ingested before text was stored.', inputSchema: { type: 'object', additionalProperties: false, required: ['source_path'], properties: { source_path: sourcePathSchema } } },
 } as const;
 const tools = Object.entries(toolDefinitions).map(([name, definition]) => ({ name, ...definition }));
 type ToolName = keyof typeof toolDefinitions;
@@ -57,7 +57,7 @@ function parseMcpArguments(name: ToolName, args: unknown): Record<string, unknow
       parseDateRange(args.date_from, args.date_to); chatAsk(args.today, args.infer_range);
       return args;
     case 'ingest_document':
-      rejectUnexpectedArguments(args, ['source_path', 'source_name', 'content', 'tag', 'event_date', 'date_kind']); requireString(args.source_path, 'source_path'); requireString(args.content, 'content');
+      rejectUnexpectedArguments(args, ['source_path', 'source_name', 'content', 'tag', 'event_date', 'date_kind', 'expected_text_hash']); requireString(args.source_path, 'source_path'); requireString(args.content, 'content');
       if (args.source_name !== undefined) requireString(args.source_name, 'source_name');
       if (args.tag !== undefined && args.tag !== null && typeof args.tag !== 'string') throw validationError('tag must be a string or null');
       if (args.event_date !== undefined && args.event_date !== null && typeof args.event_date !== 'string') throw validationError('event_date must be a string or null');

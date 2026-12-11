@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { Pool } from 'pg';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { sha256Hex } from '@rag/domain';
 import { PgRepository, type Point } from './repository.js';
 
 const adminUrl = process.env.RAG_TEST_ADMIN_URL;
@@ -126,6 +127,42 @@ suite('PostgreSQL pgvector repository', () => {
     expect(await repo.document('old')).toMatchObject({ has_text: false, content: null, chunks: [] });
     expect(await repo.document('missing')).toBeUndefined();
     await expect(pool.query("update rag_chunks set char_start = 5, char_end = 5 where point_id = 't1'")).rejects.toThrow();
+  });
+
+  it('a conditional replace stores only when the stored text still has the base hash, and never recreates a deleted document (spec 0011, AC-4)', async () => {
+    const first = 'Hello 😀 wörld\nline';
+    const put = (text: string, hash?: string, id = 'ed') => repo.replace([point({ point_id: `${id}-${text.length}`, file_id: id, source_path: `test/${id}.md`, content_size: text.length, char_start: 0, char_end: text.length, text })], { date: 'keep' }, { tag: 'keep', fallback: 'kept' }, text, hash);
+    await put(first);
+    // The text read back from PostgreSQL hashes the same as the JavaScript string, emoji included.
+    const stored = await repo.textOf('ed');
+    expect(stored).toBe(first);
+    const base = await sha256Hex(first);
+    await expect(put('stale edit', 'f'.repeat(64))).rejects.toMatchObject({ code: 'EDIT_CONFLICT' });
+    expect(await repo.textOf('ed')).toBe(first);
+    expect(await repo.document('ed')).toMatchObject({ chunk_count: 1, tag: 'kept' });
+    await put('good edit', base);
+    expect(await repo.textOf('ed')).toBe('good edit');
+    await expect(put('again from the old base', base)).rejects.toMatchObject({ code: 'EDIT_CONFLICT' });
+    // No document: NOT_FOUND, and nothing is inserted.
+    await expect(put('ghost', base, 'ghost')).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(await repo.document('ghost')).toBeUndefined();
+    expect(await repo.textOf('ghost')).toBeUndefined();
+    // A document with no stored text cannot be saved conditionally.
+    await repo.replace([point({ point_id: 'nt1', file_id: 'notext', source_path: 'test/notext.md' })]);
+    expect(await repo.textOf('notext')).toBeNull();
+    await expect(put('x', base, 'notext')).rejects.toMatchObject({ code: 'EDIT_CONFLICT' });
+  });
+
+  it('two saves from the same base: exactly one wins, including the one that waited on the other\'s lock (spec 0011, AC-4)', async () => {
+    const text = 'race base';
+    const put = (body: string, hash?: string) => repo.replace([point({ point_id: `race-${body}`, file_id: 'race', source_path: 'test/race.md', content_size: body.length, char_start: 0, char_end: body.length, text: body })], { date: 'keep' }, { tag: 'keep', fallback: null }, body, hash);
+    await put(text);
+    const base = await sha256Hex(text);
+    const results = await Promise.allSettled([put('ann edit', base), put('bob edit', base)]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const lost = results.find((r): r is PromiseRejectedResult => r.status === 'rejected')!;
+    expect(lost.reason).toMatchObject({ code: 'EDIT_CONFLICT' });
+    expect(['ann edit', 'bob edit']).toContain(await repo.textOf('race'));
   });
 
   it('rejects vectors with a dimension different from the index', async () => {

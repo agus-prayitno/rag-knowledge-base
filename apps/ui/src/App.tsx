@@ -1,4 +1,5 @@
 import { Fragment, useState, useRef, useEffect, type ReactNode } from 'react';
+import { API_BASE, busyMessage, retryHintSeconds } from './api.js';
 import { readSse } from './sse.js';
 import { DocumentDialog, type ViewerState } from './DocumentDialog.js';
 import { documentHash, isChunkNumber, parseDocumentHash } from './document-link.js';
@@ -51,17 +52,8 @@ interface UploadRow {
 }
 
 const waitSeconds = (until: number, now: number) => Math.max(1, Math.ceil((until - now) / 1000));
-/** Seconds a refused (429) request should wait: the body hint, else the `Retry-After` header, else 5. */
-async function retryHintSeconds(res: Response): Promise<number> {
-  const body = await res.json().catch(() => null) as { error?: { retry_after_seconds?: unknown } } | null;
-  const fromBody = body?.error?.retry_after_seconds;
-  if (typeof fromBody === 'number' && fromBody > 0) return Math.ceil(fromBody);
-  const header = Number(res.headers.get('Retry-After'));
-  return Number.isFinite(header) && header > 0 ? Math.ceil(header) : 5;
-}
 const BUSY_MAX_WAIT_SECONDS = 60;
 const BUSY_MAX_RESENDS = 3;
-const busyMessage = (seconds: number) => `The server is busy. Try again in ${seconds} seconds.`;
 const activeWait = (row: UploadRow, now: number) => (row.wait && row.wait.until > now ? row.wait : undefined);
 
 function uploadStatusText(row: UploadRow, now: number): string {
@@ -105,7 +97,6 @@ function QuestionRangeNote({ range, busy, onSearchAll }: { range: QuestionRange;
   );
 }
 
-const API_BASE = '/api/rag';
 
 const ERROR_TITLES: Record<string, string> = {
   GENERATION_PROVIDER_ERROR: 'AI answer unavailable',
@@ -467,7 +458,21 @@ export default function App() {
   const viewerEpoch = useRef(0);
   const openerRef = useRef<HTMLElement | null>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
-  const showViewer = (next: ViewerState | null) => { viewerRef.current = next; setViewer(next); };
+  // What the editor inside the dialog reports: unsaved edits or a running save. Close, Back and a new link look here first.
+  const editGuardRef = useRef({ dirty: false, saving: false });
+  const [discardAsk, setDiscardAsk] = useState<{ proceed: () => void } | null>(null);
+  const showViewer = (next: ViewerState | null) => {
+    viewerRef.current = next;
+    if (!next) { editGuardRef.current = { dirty: false, saving: false }; setDiscardAsk(null); }
+    setViewer(next);
+  };
+  /** Runs `action` now, or after the person chooses Discard when there are unsaved edits. Nothing runs while a save is running. */
+  const guarded = (action: () => void) => {
+    const { dirty, saving } = editGuardRef.current;
+    if (saving) return;
+    if (dirty) { setDiscardAsk({ proceed: action }); return; }
+    action();
+  };
   /** Reads the document for the dialog already showing `path` (or opens it). Only the newest call may change the screen. */
   const loadDocument = (path: string, chunk: number | undefined, passageRequested: boolean) => {
     const epoch = ++viewerEpoch.current;
@@ -481,12 +486,44 @@ export default function App() {
     );
   };
   /** Opens a document from inside the app. One history entry is added, however many documents are opened in a row. */
+  // Each history entry the dialog uses carries an increasing `ragSeq`, so a hash change can tell Back (an older entry)
+  // from a new entry (a pasted link has none). Seeded from the clock, so entries from before a reload count as older.
+  const historySeq = useRef(Date.now());
+  const dialogSeq = useRef(0);
+  /** Set while stepping back from a pasted link: the link that was declined, asked about once we land. */
+  const stepBackPending = useRef<{ link: ReturnType<typeof parseDocumentHash> } | null>(null);
+  const nextSeq = () => ++historySeq.current;
+  const stampEntry = () => {
+    const state = window.history.state;
+    if (typeof state?.ragSeq === 'number') return state.ragSeq as number;
+    const seq = nextSeq();
+    window.history.replaceState({ ...(state ?? {}), ragSeq: seq }, '');
+    return seq;
+  };
   const openDocument = (path: string, chunk?: number, opener?: HTMLElement | null) => {
     const wanted = isChunkNumber(chunk) ? chunk : undefined;
     if (!viewerRef.current) openerRef.current = opener ?? null;
-    if (window.history.state?.ragDoc) window.history.replaceState({ ragDoc: true }, '', documentHash(path, wanted));
-    else window.history.pushState({ ragDoc: true }, '', documentHash(path, wanted));
+    const seq = window.history.state?.ragDoc ? nextSeq() : (stampEntry(), nextSeq());
+    if (window.history.state?.ragDoc) window.history.replaceState({ ragDoc: true, ragSeq: seq }, '', documentHash(path, wanted));
+    else window.history.pushState({ ragDoc: true, ragSeq: seq }, '', documentHash(path, wanted));
+    dialogSeq.current = seq;
     loadDocument(path, wanted, wanted !== undefined);
+  };
+  /** A save went through: show what is stored now (read again) and refresh the library row. The old `chunk` is dropped, since ranges changed. */
+  const documentSaved = (reread?: DocumentText) => {
+    const current = viewerRef.current;
+    if (!current) return;
+    window.history.replaceState(window.history.state, '', documentHash(current.path));
+    if (reread) { viewerEpoch.current++; showViewer({ path: current.path, passageRequested: false, phase: 'ready', doc: reread }); }
+    else loadDocument(current.path, undefined, false);
+    void refreshDocuments();
+  };
+  /** Load latest brought a newer stored copy: its chunk ranges changed, so the old passage and `chunk` are dropped, as after a save. */
+  const documentChanged = (doc: DocumentText) => {
+    const current = viewerRef.current;
+    if (current?.phase !== 'ready') return;
+    window.history.replaceState(window.history.state, '', documentHash(current.path));
+    showViewer({ path: current.path, passageRequested: false, phase: 'ready', doc });
   };
   const closeDocument = () => {
     if (!viewerRef.current) return;
@@ -495,14 +532,54 @@ export default function App() {
     if (window.history.state?.ragDoc) window.history.back();
     else window.history.replaceState(null, '', window.location.pathname + window.location.search);
   };
+  /** Asks whether to drop unsaved edits; Discard closes the dialog (no link) or opens the link that was declined. */
+  const askDiscard = (link: ReturnType<typeof parseDocumentHash>) => {
+    setDiscardAsk({ proceed: () => {
+      if (!link) { closeDocument(); return; }
+      const passage = link.chunk !== undefined || link.badChunk;
+      const seq = nextSeq();
+      window.history.replaceState({ ragDoc: true, ragSeq: seq }, '', documentHash(link.path, link.chunk));
+      dialogSeq.current = seq;
+      loadDocument(link.path, link.chunk, passage);
+    } });
+  };
   /** The address bar is the truth for a loaded link, Back, and a pasted link in an open tab. */
   const syncFromHash = () => {
     const link = parseDocumentHash(window.location.hash);
-    if (!link) { if (viewerRef.current) { viewerEpoch.current++; showViewer(null); } return; }
     const current = viewerRef.current;
+    const guard = editGuardRef.current;
+    if (current && (guard.dirty || guard.saving)) {
+      const stays = link && link.path === current.path && link.chunk === current.chunk;
+      if (stays) {
+        // Landed back on the document's entry after a pasted link: only now is it safe to ask.
+        const pending = stepBackPending.current;
+        stepBackPending.current = null;
+        if (pending && !guard.saving) askDiscard(pending.link);
+        return;
+      }
+      // One paste fires both `popstate` and `hashchange`: step back once, and ignore the rest until we land.
+      if (stepBackPending.current) return;
+      // Back or a pasted link must not drop unsaved edits: show the open document's address again and ask first.
+      const here = window.history.state?.ragSeq;
+      if (typeof here === 'number' && here < dialogSeq.current) {
+        // Back landed on an older entry: put the document's entry on top again, then ask.
+        const seq = nextSeq();
+        window.history.pushState({ ragDoc: true, ragSeq: seq }, '', documentHash(current.path, current.chunk));
+        dialogSeq.current = seq;
+        if (!guard.saving) askDiscard(link);
+      } else {
+        // A pasted link (or Forward) made a newer entry: step back onto the document's own entry, so nothing is
+        // left behind it for a later close to land on. The question waits until that step lands (above).
+        stepBackPending.current = { link };
+        window.history.back();
+      }
+      return;
+    }
+    if (!link) { if (current) { viewerEpoch.current++; showViewer(null); } return; }
     // A bad chunk and no chunk both leave `chunk` undefined, so whether a passage was asked for must match too.
     const passageRequested = link.chunk !== undefined || link.badChunk;
     if (current && current.path === link.path && current.chunk === link.chunk && current.passageRequested === passageRequested) return;
+    dialogSeq.current = stampEntry();
     loadDocument(link.path, link.chunk, passageRequested);
   };
   useEffect(() => {
@@ -1103,7 +1180,20 @@ export default function App() {
           </div>
         </section>
       </main>
-      {viewer && <DocumentDialog state={viewer} onClose={closeDocument} onRetry={() => loadDocument(viewer.path, viewer.chunk, viewer.passageRequested)} />}
+      {viewer && (
+        <DocumentDialog
+          state={viewer}
+          onClose={() => guarded(closeDocument)}
+          onRetry={() => loadDocument(viewer.path, viewer.chunk, viewer.passageRequested)}
+          onSaved={documentSaved}
+          onDocChange={documentChanged}
+          onEditState={(next) => { editGuardRef.current = next; }}
+          onGuard={guarded}
+          discardAsk={discardAsk !== null}
+          onKeepEditing={() => setDiscardAsk(null)}
+          onDiscard={() => { const ask = discardAsk; if (!ask) return; setDiscardAsk(null); editGuardRef.current = { dirty: false, saving: false }; ask.proceed(); }}
+        />
+      )}
     </div>
   );
 }

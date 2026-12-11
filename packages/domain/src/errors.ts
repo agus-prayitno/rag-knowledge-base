@@ -8,6 +8,8 @@ export const validationError=(m:string)=>new RagError('VALIDATION_ERROR',m,400);
 export const notFoundError=(m:string)=>new RagError('NOT_FOUND',m,404);
 export const unsupportedMediaTypeError=(m:string)=>new RagError('UNSUPPORTED_MEDIA_TYPE',m,415);
 export const limitExceededError=(m:string)=>new RagError('LIMIT_EXCEEDED',m,413);
+/** The stored text changed since the editor opened it. The 409 only keeps `toErrorEnvelope` consistent; on the wire it travels as a failed file, never an HTTP 409. */
+export const conflictError=(m:string)=>new RagError('EDIT_CONFLICT',m,409);
 export const repositoryError=(m:string)=>new RagError('REPOSITORY_ERROR',m,500);
 export const embeddingProviderError=(m:string)=>new RagError('EMBEDDING_PROVIDER_ERROR',m,502);
 export const generationProviderError=(m:string)=>new RagError('GENERATION_PROVIDER_ERROR',m,502);

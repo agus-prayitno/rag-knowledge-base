@@ -11,6 +11,7 @@ import {
   describeLimitViolation,
   fileBytesViolation,
   fileChunksViolation,
+  conflictError,
   limitExceededError,
   isFollowUp,
   describeEmptyQuestionRange,
@@ -600,11 +601,23 @@ export class RagService {
         ? { tag: 'keep', fallback: derived === null ? null : normalizeTag(derived) }
         : { tag: 'set', value: request.tag === null ? null : normalizeTag(request.tag) };
       fileId = identity.file_id;
+      const expectedHash = request.expected_text_hash;
+      if (expectedHash !== undefined && (typeof expectedHash !== 'string' || !/^[0-9a-f]{64}$/.test(expectedHash))) {
+        throw validationError('expected_text_hash must be 64 lowercase hex characters');
+      }
       const text = normalizeDocumentText(request.content);
       const chunks = chunkText(text).chunks;
       total = chunks.length;
       const chunksOver = fileChunksViolation(total);
       if (chunksOver) { limit = chunksOver.limit; throw limitExceededError(describeLimitViolation(chunksOver)); }
+      // A save based on an out of date copy stops here, before any embedding. The transaction checks again under a row lock.
+      if (expectedHash !== undefined) {
+        let current: string | null | undefined;
+        try { current = await this.repo.textOf(identity.file_id); } catch (error) { stage = 'store'; throw error; }
+        if (current === undefined) throw notFoundError('No document found for path');
+        if (current === null) throw validationError('The document has no stored text; ingest it again before editing');
+        if (await sha256Hex(current) !== expectedHash) throw conflictError('The document changed since you opened it');
+      }
       listener.progress?.({ chunks_total: total, chunks_ready: 0, chunks_reused: 0 });
 
       stage = 'embed';
@@ -649,7 +662,7 @@ export class RagService {
       })));
 
       stage = 'store';
-      const saved = await this.repo.replace(points, dateUpdate, tagUpdate, text);
+      const saved = await this.repo.replace(points, dateUpdate, tagUpdate, text, expectedHash);
       finish('ok');
       return { ...identity, chunk_count: chunks.length, updated_at: new Date().toISOString(), tag: saved.tag, event_date: saved.event_date, date_kind: saved.date_kind, reused_chunks: reused };
     } catch (error) {
@@ -717,7 +730,7 @@ export class RagService {
     const identity = await new FileIdentityResolver().resolve(path);
     const found = await this.repo.document(identity.file_id);
     if (!found) throw notFoundError('No document found for path');
-    return found;
+    return { ...found, text_hash: found.content === null ? null : await sha256Hex(found.content) };
   }
 
   async tag(path: string, tag: string | null): Promise<SetTagResult> {

@@ -1,17 +1,17 @@
 import type { QuestionRange } from './question-range.js';
 export type DateKind = 'closed' | 'occurred';
-export interface IngestCommandRequest { content: string; source_path: string; source_name?: string; tag?: string | null; event_date?: string | null; date_kind?: string | null }
+export interface IngestCommandRequest { content: string; source_path: string; source_name?: string; tag?: string | null; event_date?: string | null; date_kind?: string | null; expected_text_hash?: string }
 export interface IngestFileResult { file_id:string; source_path:string; source_name:string; chunk_count:number; updated_at:string; tag:string|null; event_date:string|null; date_kind:DateKind|null; reused_chunks?:number }
 /** One row of the document library. Never carries the text. */
 export interface DocumentSummary { file_id:string; source_path:string; source_name:string; chunk_count:number; updated_at:string; tag:string|null; event_date:string|null; date_kind:DateKind|null; has_text:boolean }
 export interface DocumentChunkRange { chunk_index:number; char_start:number; char_end:number }
 /** One stored document with its text. `content` is null and `chunks` empty when it was ingested before the text was stored. */
-export interface DocumentText extends DocumentSummary { size_bytes:number; content:string|null; chunks:DocumentChunkRange[] }
+export interface DocumentText extends DocumentSummary { size_bytes:number; content:string|null; chunks:DocumentChunkRange[]; text_hash:string|null }
 export interface DeleteFileResult { file_id:string; source_path:string; deleted_chunks:number }
 export interface SetDateResult { file_id:string; source_path:string; event_date:string|null; date_kind:DateKind|null }
 export interface SetTagResult { file_id:string|null; source_path:string; tag:string|null }
 export interface ChatSource { file_id:string; source_path:string; chunk_index:number; similarity:number; snippet:string; event_date:string|null; date_kind:DateKind|null }
-export type RagErrorCode='VALIDATION_ERROR'|'NOT_FOUND'|'DIMENSION_MISMATCH'|'EMBEDDING_PROVIDER_ERROR'|'GENERATION_PROVIDER_ERROR'|'REPOSITORY_ERROR'|'UNSUPPORTED_MEDIA_TYPE'|'LIMIT_EXCEEDED'|'RATE_LIMITED'|'TOO_MANY_STREAMS'|'INTERNAL_ERROR';
+export type RagErrorCode='VALIDATION_ERROR'|'NOT_FOUND'|'DIMENSION_MISMATCH'|'EMBEDDING_PROVIDER_ERROR'|'GENERATION_PROVIDER_ERROR'|'REPOSITORY_ERROR'|'UNSUPPORTED_MEDIA_TYPE'|'LIMIT_EXCEEDED'|'EDIT_CONFLICT'|'RATE_LIMITED'|'TOO_MANY_STREAMS'|'INTERNAL_ERROR';
 export type ChatNoticeCode = RagErrorCode|'FOLLOW_UP_NOT_REWRITTEN'|'SESSION_NOT_SUMMARIZED';
 export interface ChatNotice { code:ChatNoticeCode; message:string; reason?:string }
 export interface ChatGenerationResult { answer:string; sources:ChatSource[]; notice?:ChatNotice; question_range?:QuestionRange }
