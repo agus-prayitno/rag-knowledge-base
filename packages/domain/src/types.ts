@@ -16,8 +16,10 @@ export type ChatNoticeCode = RagErrorCode|'FOLLOW_UP_NOT_REWRITTEN'|'SESSION_NOT
 export interface ChatNotice { code:ChatNoticeCode; message:string; reason?:string }
 export interface ChatGenerationResult { answer:string; sources:ChatSource[]; notice?:ChatNotice; question_range?:QuestionRange }
 export type IngestStage = 'validate' | 'embed' | 'store';
+/** A fixed word that refines an ingest failure `code` (spec 0012). Code reads it, never the message text. */
+export type IngestFailureReason = 'timeout' | 'rate_limited' | 'daily_quota' | 'provider_failed' | 'not_configured' | 'text_not_stored';
 /** Why one file of an ingest failed: which step, and whether trying again may help. */
-export interface IngestFailure { source_path:string; error:string; code:RagErrorCode; stage:IngestStage; retryable:boolean; attempts?:number }
+export interface IngestFailure { source_path:string; error:string; code:RagErrorCode; stage:IngestStage; retryable:boolean; attempts?:number; reason?:IngestFailureReason }
 export interface BatchSummary<T> { succeeded:T[]; failed:IngestFailure[]; has_failures:boolean }
 export type IngestRetryCause = 'timeout' | 'rate_limited' | 'server' | 'network';
 export interface IngestProgressData { source_path:string; chunks_total:number; chunks_ready:number; chunks_reused:number }

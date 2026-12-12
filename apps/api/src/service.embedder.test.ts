@@ -171,7 +171,7 @@ describe('GeminiEmbedder concurrency', () => {
     const { embedder: e } = embedder(undefined, 3);
     const error = await e.embed(['t1', 't2', 't3', 't4', 't5', 't6'], I).catch((err: unknown) => err);
     expect(error).toBeInstanceOf(ProviderError);
-    expect((error as ProviderError).kind).toBe('failed');
+    expect((error as ProviderError).kind).toBe('provider_failed');
     expect(calls).toEqual(['t1', 't2', 't3']);
     expect(signals.every((s) => s.aborted)).toBe(true);
     const next = vi.fn(() => Promise.resolve(vector()));

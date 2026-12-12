@@ -74,7 +74,7 @@ describe('POST /api/rag/ingest/stream', () => {
     const response = await app.inject({ method: 'POST', url: '/api/rag/ingest/stream', payload: { files: [{ source_path: 'a.md', content: 'one' }, { source_path: 'b.md', content: 'two' }] } });
     const events = frames(response.payload);
     expect(events.find((event) => event.event === 'file_failed')!.data).toEqual({
-      source_path: 'a.md', error: 'Embedding provider timed out after 30s', code: 'EMBEDDING_PROVIDER_ERROR', stage: 'embed', retryable: true, attempts: 2,
+      source_path: 'a.md', error: 'Embedding provider timed out after 30s', code: 'EMBEDDING_PROVIDER_ERROR', stage: 'embed', retryable: true, attempts: 2, reason: 'timeout',
     });
     expect(events.at(-1)).toMatchObject({ event: 'done', data: { has_failures: true } });
     await app.close();
@@ -133,7 +133,7 @@ describe('POST /api/rag/ingest and MCP failure fields', () => {
     const result = response.json().result;
     expect(result.isError).toBe(true);
     expect(result.content[0].text).toBe('Embedding provider rate limited the request');
-    expect(JSON.parse(result.content[1].text)).toEqual({ code: 'EMBEDDING_PROVIDER_ERROR', stage: 'embed', retryable: true, attempts: 2 });
+    expect(JSON.parse(result.content[1].text)).toEqual({ code: 'EMBEDDING_PROVIDER_ERROR', stage: 'embed', retryable: true, attempts: 2, reason: 'rate_limited' });
     await app.close();
   });
 });

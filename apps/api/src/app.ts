@@ -263,7 +263,7 @@ export function buildApp(service: RagService, staticRoot?: string, env: NodeJS.P
         const content: Array<{ type: 'text'; text: string }> = [{ type: 'text', text: error instanceof Error ? error.message : String(error) }];
         if (error instanceof TextNotStoredError) content.push({ type: 'text', text: JSON.stringify({ code: error.code }) });
         if (error instanceof RateLimitError) content.push({ type: 'text', text: JSON.stringify({ code: error.code, retry_after_seconds: error.retryAfterSeconds }) });
-        if (error instanceof IngestStageError) { const { code, stage, retryable, attempts } = toIngestFailure(error, ''); content.push({ type: 'text', text: JSON.stringify({ code, stage, retryable, ...(attempts === undefined ? {} : { attempts }) }) }); }
+        if (error instanceof IngestStageError) { const { code, stage, retryable, attempts, reason } = toIngestFailure(error, ''); content.push({ type: 'text', text: JSON.stringify({ code, stage, retryable, ...(attempts === undefined ? {} : { attempts }), ...(reason === undefined ? {} : { reason }) }) }); }
         return { jsonrpc: '2.0', id: body.id, result: { content, isError: true } };
       } finally { release?.(); watch?.dispose(); }
     }

@@ -15,6 +15,7 @@ export type EditableDocument = DocumentText & { content: string; text_hash: stri
 export const isEditable = (doc: DocumentText): doc is EditableDocument => doc.has_text && doc.content !== null && doc.text_hash !== null;
 
 const CONFLICT_TEXT = 'Someone changed this document since you opened it, so your edit was not saved.';
+const NO_TEXT = 'This document has no stored text. Ingest the file again before editing it.';
 const LOST_TEXT = 'The connection was lost and the save could not be confirmed. Your text is still here, press Save to try again.';
 
 type Notice =
@@ -23,15 +24,15 @@ type Notice =
   | { kind: 'busy'; until: number };
 
 /** The one message the dialog shows for a failed file, chosen by its code (spec 0011). */
-export function failureMessage(failure: Pick<IngestFailure, 'code' | 'error' | 'retryable'>): string {
+export function failureMessage(failure: Pick<IngestFailure, 'code' | 'error' | 'retryable' | 'reason'>): string {
   switch (failure.code) {
     case 'EDIT_CONFLICT': return CONFLICT_TEXT;
     case 'LIMIT_EXCEEDED': return failure.error;
     case 'EMBEDDING_PROVIDER_ERROR':
-      return failure.retryable ? 'Embedding failed, try Save again.' : /daily quota/i.test(failure.error) ? 'The embedding quota for today is used up. Saving cannot work until tomorrow.' : failure.error;
+      return failure.retryable ? 'Embedding failed, try Save again.' : failure.reason === 'daily_quota' ? 'The embedding quota for today is used up. Saving cannot work until tomorrow.' : failure.error;
     case 'REPOSITORY_ERROR': return 'The save could not be stored, try again.';
     case 'NOT_FOUND': return 'This document no longer exists.';
-    case 'VALIDATION_ERROR': return /no stored text/i.test(failure.error) ? 'This document has no stored text. Ingest the file again before editing it.' : failure.error;
+    case 'VALIDATION_ERROR': return failure.reason === 'text_not_stored' ? NO_TEXT : failure.error;
     default: return failure.error;
   }
 }
@@ -203,7 +204,7 @@ export function DocumentEditor({ doc, onSaved, onCancel, onLatest, onState }: Ed
     setLoadingLatest(false);
     if ('error' in stored) { setNotice({ kind: 'error', text: stored.error }); return; }
     const latest = stored.doc;
-    if (!isEditable(latest)) { setNotice({ kind: 'error', text: 'This document has no stored text. Ingest the file again before editing it.' }); return; }
+    if (!isEditable(latest)) { setNotice({ kind: 'error', text: NO_TEXT }); return; }
     setBase(latest); setDraft(latest.content); setNotice(null); setLine('Loaded the latest text.');
     onLatest(latest);
     textRef.current?.focus();

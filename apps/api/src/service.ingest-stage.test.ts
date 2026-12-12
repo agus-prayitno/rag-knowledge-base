@@ -53,7 +53,7 @@ describe('RagService.batch events and failure stages', () => {
 
     expect(summary.failed).toEqual([{
       source_path: 'a.md', error: 'Embedding provider rate limited the request',
-      code: 'EMBEDDING_PROVIDER_ERROR', stage: 'embed', retryable: true, attempts: 2,
+      code: 'EMBEDDING_PROVIDER_ERROR', stage: 'embed', retryable: true, attempts: 2, reason: 'rate_limited',
     }]);
     expect(events.filter((event) => event.event === 'file_failed' || event.event === 'file_done').map((event) => event.event)).toEqual(['file_failed', 'file_done']);
     expect(await repo.documents()).toHaveLength(1);
@@ -105,7 +105,7 @@ describe('toIngestFailure', () => {
   it('maps a missing key to a fixed, not retryable embed failure without attempts', () => {
     const error = new IngestStageError('embed', new ProviderError('not_configured', 'embed'));
     expect(toIngestFailure(error, 'a.md')).toEqual({
-      source_path: 'a.md', error: 'Embedding provider is not configured', code: 'EMBEDDING_PROVIDER_ERROR', stage: 'embed', retryable: false,
+      source_path: 'a.md', error: 'Embedding provider is not configured', code: 'EMBEDDING_PROVIDER_ERROR', stage: 'embed', retryable: false, reason: 'not_configured',
     });
   });
 

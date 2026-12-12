@@ -1,10 +1,10 @@
-import type { RagErrorCode } from './types.js';
-export class RagError extends Error { constructor(public readonly code:RagErrorCode, message:string, public readonly status=400){super(message)} }
+import type { IngestFailureReason, RagErrorCode } from './types.js';
+export class RagError extends Error { constructor(public readonly code:RagErrorCode, message:string, public readonly status=400, public readonly reason?:IngestFailureReason){super(message)} }
 /** A refusal because of a request budget or a full slot pool: status 429 with a retry hint. It has no `statusCode`, so `toErrorEnvelope` keeps its code. */
 export class RateLimitError extends RagError { constructor(code:'RATE_LIMITED'|'TOO_MANY_STREAMS',message:string,public readonly retryAfterSeconds:number){super(code,message,429)} }
 export const rateLimitedError=(seconds:number)=>new RateLimitError('RATE_LIMITED',`Too many requests. Try again in ${seconds} seconds.`,seconds);
 export const tooManyStreamsError=(seconds:number)=>new RateLimitError('TOO_MANY_STREAMS',`The server is busy. Try again in ${seconds} seconds.`,seconds);
-export const validationError=(m:string)=>new RagError('VALIDATION_ERROR',m,400);
+export const validationError=(m:string,reason?:IngestFailureReason)=>new RagError('VALIDATION_ERROR',m,400,reason);
 export const notFoundError=(m:string)=>new RagError('NOT_FOUND',m,404);
 export const unsupportedMediaTypeError=(m:string)=>new RagError('UNSUPPORTED_MEDIA_TYPE',m,415);
 export const limitExceededError=(m:string)=>new RagError('LIMIT_EXCEEDED',m,413);

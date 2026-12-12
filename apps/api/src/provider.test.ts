@@ -6,9 +6,9 @@ describe('ProviderError', () => {
     ['timeout', 'embed', 15000, 'Embedding provider timed out after 15s', 'EMBEDDING_PROVIDER_ERROR'],
     ['timeout', 'embed', 1500, 'Embedding provider timed out after 1.5s', 'EMBEDDING_PROVIDER_ERROR'],
     ['rate_limited', 'embed', undefined, 'Embedding provider rate limited the request', 'EMBEDDING_PROVIDER_ERROR'],
-    ['failed', 'embed', undefined, 'Embedding provider request failed', 'EMBEDDING_PROVIDER_ERROR'],
+    ['provider_failed', 'embed', undefined, 'Embedding provider request failed', 'EMBEDDING_PROVIDER_ERROR'],
     ['timeout', 'generate', 20000, 'Generation provider timed out after 20s', 'GENERATION_PROVIDER_ERROR'],
-    ['failed', 'generate', undefined, 'Generation provider request failed', 'GENERATION_PROVIDER_ERROR'],
+    ['provider_failed', 'generate', undefined, 'Generation provider request failed', 'GENERATION_PROVIDER_ERROR'],
   ] as const)('%s on %s gives a fixed message and code', (kind, op, timeoutMs, message, code) => {
     const error = new ProviderError(kind, op, timeoutMs);
     expect(error.message).toBe(message);
@@ -19,7 +19,7 @@ describe('ProviderError', () => {
 
   it('maps to a 502 envelope through the shared error mapper', async () => {
     const { toErrorEnvelope } = await import('@rag/domain');
-    expect(toErrorEnvelope(new ProviderError('failed', 'embed'))).toEqual({
+    expect(toErrorEnvelope(new ProviderError('provider_failed', 'embed'))).toEqual({
       status: 502,
       error: { code: 'EMBEDDING_PROVIDER_ERROR', message: 'Embedding provider request failed' },
     });

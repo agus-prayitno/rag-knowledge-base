@@ -209,15 +209,15 @@ describe('failures keep the draft (AC-5, AC-6)', () => {
   });
 
   it.each([
-    ['EMBEDDING_PROVIDER_ERROR', true, 'Embedding provider request failed', 'Embedding failed, try Save again.'],
-    ['EMBEDDING_PROVIDER_ERROR', false, 'Embedding provider daily quota is used up, try again later', 'until tomorrow'],
-    ['REPOSITORY_ERROR', true, 'pg down', 'The save could not be stored, try again.'],
-    ['NOT_FOUND', false, 'No document found for path', 'no longer exists'],
-    ['LIMIT_EXCEEDED', false, 'File makes 2,001 chunks; the limit is 2,000 per file.', '2,001 chunks'],
-    ['VALIDATION_ERROR', false, 'The document has no stored text; ingest it again before editing', 'no stored text'],
-  ])('%s (retryable %s) shows its message, keeps the draft and Save works again', async (code, retryable, error, expected) => {
+    ['EMBEDDING_PROVIDER_ERROR', true, 'Embedding provider request failed', 'Embedding failed, try Save again.', undefined],
+    ['EMBEDDING_PROVIDER_ERROR', false, 'Embedding provider daily quota is used up, try again later', 'until tomorrow', 'daily_quota'],
+    ['REPOSITORY_ERROR', true, 'pg down', 'The save could not be stored, try again.', undefined],
+    ['NOT_FOUND', false, 'No document found for path', 'no longer exists', undefined],
+    ['LIMIT_EXCEEDED', false, 'File makes 2,001 chunks; the limit is 2,000 per file.', '2,001 chunks', undefined],
+    ['VALIDATION_ERROR', false, 'The document has no stored text; ingest it again before editing', 'no stored text', 'text_not_stored'],
+  ])('%s (retryable %s) shows its message, keeps the draft and Save works again', async (code, retryable, error, expected, reason?: string) => {
     let fail = true;
-    const api = mockApi({ ingest: (body) => { if (fail) return failedStream({ code, retryable, error }); api.store.content = String(body.files[0].content); return doneStream(); } });
+    const api = mockApi({ ingest: (body) => { if (fail) return failedStream({ code, retryable, error, ...(reason ? { reason } : {}) }); api.store.content = String(body.files[0].content); return doneStream(); } });
     const v = render(<App />);
     const box = await startEditing(v);
     type(box, 'Draft.');

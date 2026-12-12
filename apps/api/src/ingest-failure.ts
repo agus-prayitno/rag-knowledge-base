@@ -8,6 +8,9 @@ export class IngestStageError extends Error {
   }
 }
 
+/** The reason, when the error carries one. Never copied at the store stage, where a database error sets none (spec 0012). */
+const reasonOf = (error: RagError) => (error.reason === undefined ? {} : { reason: error.reason });
+
 /** Turns an ingest error into the failure every surface reports (stream, JSON route, MCP). */
 export function toIngestFailure(error: unknown, sourcePath: string): IngestFailure {
   const stage: IngestStage = error instanceof IngestStageError ? error.stage : 'validate';
@@ -19,9 +22,9 @@ export function toIngestFailure(error: unknown, sourcePath: string): IngestFailu
   if (stage === 'store' && cause instanceof RagError && cause.code !== 'REPOSITORY_ERROR') return { ...base, code: cause.code, retryable: false };
   if (stage === 'store') return { ...base, code: 'REPOSITORY_ERROR', retryable: true };
   if (cause instanceof ProviderError && stage === 'embed') {
-    return { ...base, code: cause.code, retryable: cause.retryable, ...(cause.attempts === undefined ? {} : { attempts: cause.attempts }) };
+    return { ...base, code: cause.code, retryable: cause.retryable, ...(cause.attempts === undefined ? {} : { attempts: cause.attempts }), ...reasonOf(cause) };
   }
-  if (cause instanceof RagError && stage !== 'embed') return { ...base, code: cause.code, retryable: false };
+  if (cause instanceof RagError && stage !== 'embed') return { ...base, code: cause.code, retryable: false, ...reasonOf(cause) };
   const code: RagErrorCode = cause instanceof RagError ? cause.code : 'INTERNAL_ERROR';
-  return { ...base, code, retryable: false };
+  return { ...base, code, retryable: false, ...(cause instanceof RagError ? reasonOf(cause) : {}) };
 }

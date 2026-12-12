@@ -17,7 +17,7 @@ describe('ingest cancellation and failure', () => {
 
     expect(result.failed).toEqual([{
       source_path: 'a.md', error: 'Embedding provider timed out after 15s',
-      code: 'EMBEDDING_PROVIDER_ERROR', stage: 'embed', retryable: true, attempts: 2,
+      code: 'EMBEDDING_PROVIDER_ERROR', stage: 'embed', retryable: true, attempts: 2, reason: 'timeout',
     }]);
     expect(result.succeeded.map((r) => r.source_path)).toEqual(['b.md']);
     expect(replace).toHaveBeenCalledTimes(1);

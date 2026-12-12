@@ -28,7 +28,7 @@ describe('toIngestFailure (AC-9 failure mapping)', () => {
   it('carries the attempt count and retryable flag of a provider failure at the embed stage', () => {
     const cause = new ProviderError('rate_limited', 'embed', undefined, { attempts: 4, retryable: true });
     const failure = toIngestFailure(new IngestStageError('embed', cause), 'a.md');
-    expect(failure).toEqual({ source_path: 'a.md', error: 'Embedding provider rate limited the request', stage: 'embed', code: 'EMBEDDING_PROVIDER_ERROR', retryable: true, attempts: 4 });
+    expect(failure).toEqual({ source_path: 'a.md', error: 'Embedding provider rate limited the request', stage: 'embed', code: 'EMBEDDING_PROVIDER_ERROR', retryable: true, attempts: 4, reason: 'rate_limited' });
   });
 
   it('leaves attempts out when the provider error has none (for example a missing key)', () => {
@@ -39,7 +39,7 @@ describe('toIngestFailure (AC-9 failure mapping)', () => {
   });
 
   it('never marks a non retryable provider failure as retryable', () => {
-    const cause = new ProviderError('failed', 'embed', undefined, { attempts: 1, retryable: false });
+    const cause = new ProviderError('provider_failed', 'embed', undefined, { attempts: 1, retryable: false });
     expect(toIngestFailure(new IngestStageError('embed', cause), 'a.md')).toMatchObject({ retryable: false, attempts: 1 });
   });
 

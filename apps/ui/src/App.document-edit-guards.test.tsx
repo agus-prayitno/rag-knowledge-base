@@ -45,16 +45,19 @@ const saveButton = (v: ReturnType<typeof render>) => v.getByRole('button', { nam
 const change = async (v: ReturnType<typeof render>, box: HTMLTextAreaElement, value: string) => { fireEvent.change(box, { target: { value } }); await waitFor(() => expect(saveButton(v).disabled).toBe(false)); };
 
 describe('failure messages (spec 0011, messages by failure)', () => {
-  const f = (code: string, error = 'x', retryable = false) => failureMessage({ code: code as never, error, retryable });
+  const f = (code: string, error = 'x', retryable = false, reason?: string) => failureMessage({ code: code as never, error, retryable, ...(reason ? { reason: reason as never } : {}) });
   it('maps every code to the one message the dialog shows', () => {
     expect(f('EDIT_CONFLICT')).toContain('Someone changed this document');
     expect(f('LIMIT_EXCEEDED', 'File is 2 MiB; the limit is 1 MiB per file.')).toBe('File is 2 MiB; the limit is 1 MiB per file.');
     expect(f('EMBEDDING_PROVIDER_ERROR', 'timed out', true)).toBe('Embedding failed, try Save again.');
-    expect(f('EMBEDDING_PROVIDER_ERROR', 'Embedding provider daily quota is used up, try again later')).toContain('until tomorrow');
+    expect(f('EMBEDDING_PROVIDER_ERROR', 'Embedding provider daily quota is used up, try again later', false, 'daily_quota')).toContain('until tomorrow');
+    expect(f('EMBEDDING_PROVIDER_ERROR', 'anything at all', false, 'daily_quota')).toContain('until tomorrow');
+    expect(f('EMBEDDING_PROVIDER_ERROR', 'Embedding provider daily quota is used up')).toBe('Embedding provider daily quota is used up');
     expect(f('EMBEDDING_PROVIDER_ERROR', 'Embedding provider is not configured')).toBe('Embedding provider is not configured');
     expect(f('REPOSITORY_ERROR', 'pg', true)).toBe('The save could not be stored, try again.');
     expect(f('NOT_FOUND')).toBe('This document no longer exists.');
-    expect(f('VALIDATION_ERROR', 'The document has no stored text; ingest it again')).toContain('Ingest the file again');
+    expect(f('VALIDATION_ERROR', 'a reworded message', false, 'text_not_stored')).toContain('Ingest the file again');
+    expect(f('VALIDATION_ERROR', 'The document has no stored text; ingest it again')).toBe('The document has no stored text; ingest it again');
     expect(f('VALIDATION_ERROR', 'expected_text_hash is bad')).toBe('expected_text_hash is bad');
     expect(f('INTERNAL_ERROR', 'Something odd')).toBe('Something odd');
   });

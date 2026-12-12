@@ -7,11 +7,19 @@ The application is designed for local Kubernetes development. One Node.js contai
 ## Features
 
 - Upload `.md`, `.markdown`, `.txt`, and `.text` documents in batches.
-- Deterministic document identity, chunking, embeddings, and repeatable replacement.
+- Large documents ingest reliably: texts are embedded in groups with patient retries, unchanged chunks reuse their stored vectors, and a streamed ingest route shows live progress per file (`Embedding x / n`, `Retrying`, `Waiting for quota`) with `Retry failed` for the files that did not save.
+- Ingest size limits, checked before any embedding: 1 MiB and 2,000 chunks per file, 50 files and 4 MiB per request. An oversized file fails alone.
+- Each failed file reports its stage, whether a retry may help, and an optional `reason` (for example `daily_quota`), so a client never has to read message text.
+- Deterministic document identity, chunking, embeddings, and repeatable replacement. Re ingesting a file keeps its stored tag and date unless you send new ones.
 - Semantic retrieval using PostgreSQL pgvector cosine similarity search.
+- Optional document dates (`closed` or `occurred`) and a date range filter on chat. A time phrase in the question (`last month`, `2 years ago`, `between October and December`) is read as a range, with a "Search all dates" button to undo it.
+- View a document's original text in the UI, with the cited chunk highlighted, plus Copy text, Download, and a shareable `#doc=` link.
+- Edit a document's text in the UI. A save re chunks and re embeds through the normal ingest path and keeps tag and date. A save based on an out of date copy is refused, so two people never silently overwrite each other.
 - Tag, filter, and delete indexed documents.
 - Progressive Gemini answers with sources, fallback excerpts, and explicit stream errors.
-- MCP tools for search, ingest, tag updates, and deletion.
+- Chat sessions with follow up questions: the browser holds the memory (recent turns plus a rolling summary), with a Reset button. The conversation survives a reload and is dropped after an idle limit.
+- Request rate limits and open stream caps for chat, ingest, and MCP, answered with `429` and a retry hint, and a friendly "try again shortly" message in the UI.
+- MCP tools for search, ingest, tag updates, date updates, deletion, and reading a stored document.
 - Fastify liveness (`/health`) and database-backed readiness (`/ready`) probes.
 - Docker and Kustomize manifests for a non-root Kubernetes deployment.
 
@@ -34,7 +42,7 @@ The npm workspaces have a one-way dependency structure:
 | --- | --- |
 | `apps/api` | Fastify routes, PostgreSQL repository, Gemini adapters, SSE, MCP |
 | `apps/ui` | React/Vite UI and browser SSE client |
-| `packages/domain` | Runtime-neutral contracts, errors, chunking, path identity, tag rules |
+| `packages/domain` | Runtime-neutral contracts, errors, chunking, path identity, tag, date, and size limit rules, question time range, chat session contract |
 
 Both applications may import `@rag/domain`; neither imports the other.
 
@@ -84,7 +92,11 @@ Open <http://localhost:3000>. For UI-only development, run `npm run dev -w @rag/
 | `JIRA_BASE_URL` | No | Public HTTPS Jira browse URL; ticket links are disabled when absent or invalid |
 | `DATABASE_SSL` | No | Set to `false` to disable PostgreSQL TLS; otherwise TLS is enabled |
 | `PORT` | No | HTTP port; defaults to `3000` |
+| `APP_TIMEZONE` | No | IANA zone that decides which day is "today" for question time phrases; defaults to `UTC` |
+| `CHAT_SESSION_IDLE_MINUTES` | No | Minutes with no question or finished answer before the browser drops its saved conversation; defaults to `1440` |
 | `RAG_TEST_ADMIN_URL` | Integration tests only | PostgreSQL administrator URL with disposable-database privileges |
+
+Provider timeouts, embedding concurrency and batch size, request rate limits, stream slots, and chat session size limits also have environment variables with safe defaults. They are read once at startup, an invalid value warns and uses its default, and the defaults live in `k8s/base/configmap.yaml`. See `AGENTS.md` for the full list.
 
 `DATABASE_HOST`, `DATABASE_USER`, `DATABASE_PASSWORD`, `DATABASE_PORT`, and `DATABASE_NAME` are also supported as a legacy alternative to `DATABASE_URL`. Prefer one complete `DATABASE_URL` in deployments.
 
@@ -99,13 +111,18 @@ The UI uses same-origin `/api/rag/*` calls.
 | `GET` | `/api/rag/health` | API status and embedding-key presence |
 | `GET` | `/api/rag/config` | Public browser configuration, including optional Jira browse URL |
 | `GET` | `/api/rag/documents` | Indexed document list |
-| `POST` | `/api/rag/ingest` | Batch document registration |
+| `GET` | `/api/rag/document?source_path=` | One document with its stored text, chunk ranges, and `text_hash` |
+| `POST` | `/api/rag/ingest` | Batch document registration (JSON, not multipart); a mixed result is HTTP 207 |
+| `POST` | `/api/rag/ingest/stream` | Same body, answered as SSE with per file progress; also used for edits with `expected_text_hash` |
 | `POST` | `/api/rag/tag` | Set or clear a document tag |
+| `POST` | `/api/rag/date` | Set or clear a document date without re embedding |
 | `POST` | `/api/rag/delete` | Delete a document and all chunks |
 | `POST` | `/api/rag/chat` | SSE response containing sources and answer tokens |
 | `POST` | `/mcp` | JSON-RPC MCP endpoint |
 
-The chat endpoint sends `sources`, `token`, `notice`, `error`, and `done` SSE events. When Gemini fails before producing a token, the service reports a notice and returns the retrieved excerpts as an extractive fallback.
+The chat endpoint sends `session` (follow ups only), `sources`, `token`, `notice`, `error`, and `done` SSE events. When Gemini fails before producing a token, the service reports a notice and returns the retrieved excerpts as an extractive fallback.
+
+The ingest stream sends `file_start`, `progress`, `retry`, `quota_wait`, `file_done`, `file_failed`, and one `done` summary, plus a heartbeat comment every 15 seconds. MCP exposes six tools: `search_knowledge_base`, `ingest_document`, `set_document_tag`, `set_document_date`, `delete_document`, and `get_document`. Chat, ingest, and MCP calls over their per minute budget or stream cap get `429` (an MCP tool error) with `retry_after_seconds`.
 
 ## Development and quality checks
 
@@ -237,6 +254,8 @@ kubectl logs -n app deployment/rag-app
 
 ## Documentation
 
+- [Feature specs](docs/specs/) and the [scope](docs/scope/scope.md)
+- [Migration implementation record](docs/fastify-migration-plan.md)
 - [Docker details](docker/README.md)
 - [Kubernetes configuration](k8s/README.md)
 

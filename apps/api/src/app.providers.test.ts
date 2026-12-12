@@ -58,7 +58,7 @@ describe('provider limits at the HTTP edge', () => {
     expect(response.statusCode).toBe(207);
     expect(response.json().failed).toEqual([{
       source_path: 'a.md', error: 'Embedding provider rate limited the request',
-      code: 'EMBEDDING_PROVIDER_ERROR', stage: 'embed', retryable: false,
+      code: 'EMBEDDING_PROVIDER_ERROR', stage: 'embed', retryable: false, reason: 'rate_limited',
     }]);
     expect(response.json().succeeded).toHaveLength(1);
     await app.close();

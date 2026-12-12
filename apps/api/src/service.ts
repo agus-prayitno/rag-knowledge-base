@@ -12,6 +12,7 @@ import {
   fileBytesViolation,
   fileChunksViolation,
   conflictError,
+  RagError,
   limitExceededError,
   isFollowUp,
   describeEmptyQuestionRange,
@@ -338,7 +339,7 @@ export class GeminiEmbedder implements Embedder {
         const detail = { attempts: attempt, retryable: result.retryable };
         const error = result.cause === 'timeout'
           ? new ProviderError('timeout', 'embed', this.batchTimeoutMs, detail)
-          : new ProviderError(result.dailyQuota ? 'daily_quota' : result.status === 429 ? 'rate_limited' : 'failed', 'embed', undefined, detail);
+          : new ProviderError(result.dailyQuota ? 'daily_quota' : result.status === 429 ? 'rate_limited' : 'provider_failed', 'embed', undefined, detail);
         fail(error);
         release();
         throw error;
@@ -441,7 +442,7 @@ export class GeminiEmbedder implements Embedder {
       if (!willRetry) {
         const error = result.cause === 'timeout'
           ? new ProviderError('timeout', 'embed', this.timeoutMs)
-          : new ProviderError(result.status === 429 ? 'rate_limited' : 'failed', 'embed');
+          : new ProviderError(result.status === 429 ? 'rate_limited' : 'provider_failed', 'embed');
         fail(error);
         release();
         throw error;
@@ -572,7 +573,7 @@ export class RagService {
     let reused = 0;
     let limit: IngestLimit | undefined;
     // One info line per file that finished (not one that was cancelled), never with text or keys.
-    const finish = (outcome: 'ok' | 'failed') => this.logger.info({
+    const finish = (outcome: 'ok' | 'failed', failure?: unknown) => this.logger.info({
       op: 'ingest',
       ...(fileId === undefined ? {} : { file_id: fileId }),
       chunks_total: total,
@@ -580,7 +581,7 @@ export class RagService {
       groups: usage.groups,
       quota_wait_ms: Math.round(usage.quotaWaitMs),
       outcome,
-      ...(outcome === 'failed' ? { stage, ...(limit === undefined ? {} : { limit }) } : {}),
+      ...(outcome === 'failed' ? { stage, ...(limit === undefined ? {} : { limit }), ...(failure instanceof RagError && failure.reason ? { reason: failure.reason } : {}) } : {}),
       elapsed_ms: Math.round(performance.now() - startedAt),
     }, 'Ingest finished');
     try {
@@ -615,7 +616,7 @@ export class RagService {
         let current: string | null | undefined;
         try { current = await this.repo.textOf(identity.file_id); } catch (error) { stage = 'store'; throw error; }
         if (current === undefined) throw notFoundError('No document found for path');
-        if (current === null) throw validationError('The document has no stored text; ingest it again before editing');
+        if (current === null) throw validationError('The document has no stored text; ingest it again before editing', 'text_not_stored');
         if (await sha256Hex(current) !== expectedHash) throw conflictError('The document changed since you opened it');
       }
       listener.progress?.({ chunks_total: total, chunks_ready: 0, chunks_reused: 0 });
@@ -668,7 +669,7 @@ export class RagService {
     } catch (error) {
       // A cancellation is not a failure of any step; callers read it from their own signal.
       if (signal?.aborted && error === signal.reason) throw error;
-      finish('failed');
+      finish('failed', error);
       throw new IngestStageError(stage, error);
     }
   }

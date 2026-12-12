@@ -1,4 +1,4 @@
-import { RagError } from '@rag/domain';
+import { RagError, type IngestFailureReason } from '@rag/domain';
 
 export interface ProviderLogger {
   warn(details: Record<string, unknown>, message: string): void;
@@ -21,7 +21,7 @@ export function createDeferredLogger(): DeferredLogger {
   };
 }
 
-export type ProviderErrorKind = 'timeout' | 'rate_limited' | 'daily_quota' | 'failed' | 'not_configured';
+export type ProviderErrorKind = Exclude<IngestFailureReason, 'text_not_stored'>;
 
 function messageFor(kind: ProviderErrorKind, op: 'embed' | 'generate', timeoutMs?: number): string {
   const subject = op === 'embed' ? 'Embedding' : 'Generation';
@@ -53,6 +53,7 @@ export class ProviderError extends RagError {
       op === 'embed' ? 'EMBEDDING_PROVIDER_ERROR' : 'GENERATION_PROVIDER_ERROR',
       messageFor(kind, op, timeoutMs),
       502,
+      kind,
     );
     this.attempts = detail.attempts;
     this.retryable = detail.retryable ?? false;
