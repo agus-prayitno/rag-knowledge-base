@@ -31,7 +31,7 @@ jobs:
       # A throwaway database that exists only for this job, not a secret.
       RAG_TEST_ADMIN_URL: postgresql://postgres:postgres@localhost:5432/postgres
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: 22.14.0
@@ -44,7 +44,7 @@ jobs:
     env:
       IMAGE: rag-app:ci-${{ github.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v3
       - name: Build the image (not pushed)
         uses: docker/build-push-action@v6
