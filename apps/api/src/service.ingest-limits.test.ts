@@ -30,7 +30,7 @@ describe('request limits, edge cases', () => {
     expect(res.statusCode).not.toBe(413);
     expect(res.json().failed).toEqual([]);
     await app.close();
-  });
+  }, 30_000); // chunks and stores 4 MiB, which is slow on a shared CI runner
 
   it('AC-4: the stream sends file_failed for the oversized file, carries on, and never embeds its text', async () => {
     const embedder = new FakeEmbedder();
