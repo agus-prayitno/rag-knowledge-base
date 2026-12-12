@@ -6,7 +6,9 @@ import { sha256Hex } from '@rag/domain';
 import { PgRepository, type Point } from './repository.js';
 
 const adminUrl = process.env.RAG_TEST_ADMIN_URL;
-const suite = adminUrl ? describe : describe.skip;
+// In CI a missing URL (a typo in the workflow) must fail, never skip quietly.
+const requiredInCi = process.env.CI === 'true' && !adminUrl;
+const suite = adminUrl || requiredInCi ? describe : describe.skip;
 const database = `rag_integration_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 const quote = (identifier: string) => `"${identifier.replaceAll('"', '""')}"`;
 const unitVector = (dimension = 0) => Array.from({ length: 1536 }, (_unused, index) => index === dimension ? 1 : 0);
@@ -22,6 +24,7 @@ suite('PostgreSQL pgvector repository', () => {
   let databaseCreated = false;
 
   beforeAll(async () => {
+    if (requiredInCi) throw new Error('RAG_TEST_ADMIN_URL must be set when CI=true');
     admin = new Pool({ connectionString: adminUrl });
     await admin.query(`create database ${quote(database)}`);
     databaseCreated = true;

@@ -27,3 +27,12 @@ curl -fsS http://localhost:3001/ready
 curl -fsS http://localhost:3001/ | grep -q '<div id="root">'
 docker stop rag-app-smoke
 ```
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every pull request and every push to `main` (it needs the repository on GitHub). Two jobs run side by side:
+
+- `verify` runs `npm ci` and `npm run verify` on Node 22.14.0, with a throwaway `pgvector/pgvector:pg16` service so the repository integration suite runs. In CI, a missing `RAG_TEST_ADMIN_URL` fails that suite instead of skipping it. `verify` runs the suite twice (`npm test`, then `test:coverage`), each on its own temporary database.
+- `image` builds `docker/Dockerfile` with the revision label (nothing is pushed), starts the container with a database address that refuses at once, and calls `/health` once a second for up to 30 seconds. It then renders `kubectl kustomize k8s/overlays/local` and `k8s/migrations`.
+
+Keep `node-version` in the workflow equal to the `FROM node:...-alpine` lines in the Dockerfile; a test checks it. Dependabot proposes weekly updates for the workflow's actions. To tag and prepare a release for your local cluster, see `k8s/README.md`.

@@ -7,8 +7,4 @@ dist
 *.tsbuildinfo
 **/*.tsbuildinfo
 .git
-.gitignore
-.agents/**
-skills-lock.json
-AGENTS.md
-docker/**
+.release

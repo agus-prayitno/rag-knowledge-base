@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # A throwaway database that exists only for this job, not a secret.
+      RAG_TEST_ADMIN_URL: postgresql://postgres:postgres@localhost:5432/postgres
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.14.0
+          cache: npm
+      - run: npm ci
+      - run: npm run verify
+
+  image:
+    runs-on: ubuntu-24.04
+    env:
+      IMAGE: rag-app:ci-${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the image (not pushed)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          push: false
+          load: true
+          tags: ${{ env.IMAGE }}
+          labels: org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Start the container and check /health
+        run: |
+          # Port 1 inside the container refuses at once; an address that hangs
+          # would wait on the first database query and miss the 30 second limit.
+          docker run -d --name rag-ci -p 3000:3000 \
+            -e DATABASE_URL=postgresql://ci:ci@127.0.0.1:1/ci \
+            -e DATABASE_SSL=false \
+            "$IMAGE"
+          for _ in $(seq 1 30); do
+            if curl -fsS http://localhost:3000/health; then exit 0; fi
+            sleep 1
+          done
+          echo "The container did not answer /health within 30 seconds" >&2
+          docker logs rag-ci
+          exit 1
+      - name: Stop the container
+        if: always()
+        run: docker rm -f rag-ci
+      - name: Render the Kubernetes manifests
+        run: |
+          kubectl kustomize k8s/overlays/local > /dev/null
+          kubectl kustomize k8s/migrations > /dev/null
