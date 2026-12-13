@@ -58,6 +58,10 @@ main>section:nth-child(2) form { display:flex; gap:.5rem; } main>section:nth-chi
 
 @media (max-width:800px) { header>div,main { padding-left:1rem; padding-right:1rem; } main { grid-template-columns:1fr; gap:1.25rem; padding-top:1.25rem; } main>section:nth-child(2) { height:min(640px,70vh); } }
 
+/* Tag list toggle */
+.tags-toggle { display:flex; align-items:center; gap:.375rem; width:100%; padding:.625rem 1.25rem; font-size:.75rem; font-weight:500; color:#57534e; text-align:left; overflow-wrap:anywhere; }
+.tags-toggle:hover { background:#fafaf9; }
+
 /* Date and range controls */
 .date-row { display:flex; flex-wrap:wrap; align-items:center; gap:.5rem; margin-top:.25rem; }
 .date-row input,.date-row select { flex:1 1 8rem; width:auto; padding:.35rem .5rem; font-size:.8125rem; }

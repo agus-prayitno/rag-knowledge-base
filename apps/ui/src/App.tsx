@@ -9,7 +9,7 @@ import {
 } from './chat-store.js';
 import {
   Send, Loader2, FileText, MessageSquare, Trash2, FilePlus2, BookOpen, Sparkles,
-  Tag, Search, X, FolderOpen, AlertTriangle, CalendarDays, RotateCcw, Eye,
+  Tag, Search, X, FolderOpen, AlertTriangle, CalendarDays, RotateCcw, Eye, ChevronDown, ChevronRight,
 } from 'lucide-react';
 import {
   DEFAULT_SESSION_IDLE_MINUTES, DEFAULT_SESSION_MAX_BYTES, DEFAULT_SESSION_MAX_TURNS, MAX_TURN_ANSWER_CHARS, MAX_TURN_QUESTION_CHARS, MAX_TURN_SOURCE_PATHS,
@@ -318,6 +318,7 @@ export default function App() {
   const [health, setHealth] = useState<{ embeddingConfigured: boolean } | null>(null);
   const [jiraBaseUrl, setJiraBaseUrl] = useState<string | null>(null);
   const [activeTag, setActiveTag] = useState<string | null>(null); // null = all, 'untagged' = untagged
+  const [tagsOpen, setTagsOpen] = useState(false); // chips start hidden on every load, never saved
   const [search, setSearch] = useState('');
   const [editingId, setEditingId] = useState<string | null>(null);
   const [savingTag, setSavingTag] = useState(false);
@@ -995,7 +996,19 @@ export default function App() {
             </div>
 
             {sortedTags.length > 0 && (
-              <div className="px-5 py-3 border-b border-stone-100 flex flex-wrap gap-1.5">
+              <div className="border-b border-stone-100">
+                <button
+                  type="button"
+                  className="tags-toggle"
+                  aria-expanded={tagsOpen}
+                  aria-controls="tag-chips"
+                  onClick={() => setTagsOpen((open) => !open)}
+                >
+                  {tagsOpen ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                  {tagsOpen ? 'Hide tags' : activeTag ? `Show tags (${activeTag})` : 'Show tags'}
+                </button>
+                {tagsOpen && (
+              <div id="tag-chips" className="px-5 pb-3 flex flex-wrap gap-1.5">
                 <button
                   onClick={() => setActiveTag(null)}
                   className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-full text-xs font-medium transition-colors ${
@@ -1024,6 +1037,8 @@ export default function App() {
                     {tag} <span className="opacity-60">{tagCounts.get(tag)}</span>
                   </button>
                 ))}
+              </div>
+                )}
               </div>
             )}
 
