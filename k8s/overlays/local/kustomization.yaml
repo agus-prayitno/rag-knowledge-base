@@ -4,6 +4,7 @@ resources:
   - ingress.yaml
 patches:
   - path: configmap-patch.yaml
+  - path: deployment-patch.yaml
 images:
   - name: rag-app
     newName: rag-app

@@ -18,6 +18,11 @@ describe('Kustomize image settings', () => {
   it('uses the same namespace in both', () => {
     expect(field(migrations, 'namespace')).toBe(field(overlay, 'namespace'));
   });
+
+  it('never pulls the app image, so a missing local image fails at once', () => {
+    expect(overlay).toContain('deployment-patch.yaml');
+    expect(field(read('k8s/overlays/local/deployment-patch.yaml'), 'imagePullPolicy')).toBe('Never');
+  });
 });
 
 describe('CI workflow', () => {
@@ -49,6 +54,10 @@ describe('CI workflow', () => {
   it('starts the container with a database address that refuses at once', () => {
     expect(workflow).toContain('DATABASE_URL=postgresql://ci:ci@127.0.0.1:1/ci');
     expect(workflow).toContain('DATABASE_SSL=false');
+  });
+
+  it('tests against the PostgreSQL major version the cluster runs', () => {
+    expect(workflow).toContain('image: pgvector/pgvector:pg18');
   });
 
   it('renders both Kubernetes targets', () => {
