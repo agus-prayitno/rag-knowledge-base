@@ -12,6 +12,10 @@ const suite = adminUrl || requiredInCi ? describe : describe.skip;
 const database = `rag_integration_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
 const quote = (identifier: string) => `"${identifier.replaceAll('"', '""')}"`;
 const unitVector = (dimension = 0) => Array.from({ length: 1536 }, (_unused, index) => index === dimension ? 1 : 0);
+// The teardown below terminates every backend of the temporary database. pg-pool re emits a client error as a pool
+// 'error' event, and an event emitter with no listener throws, so a FATAL 57P01 on a connection that is still closing
+// would surface as an uncaught exception that fails the run.
+const ignoreTeardownErrors = (pool: Pool) => pool.on('error', () => undefined);
 const point = (overrides: Partial<Point> = {}): Point => ({
   point_id: 'point-1', file_id: 'file-1', chunk_index: 0, content_hash: 'hash-1', text: 'integration text', embedding: unitVector(),
   source_path: 'test/a.md', source_name: 'a.md', content_size: 16, embedding_model: 'gemini-embedding-2', ...overrides,
@@ -26,11 +30,13 @@ suite('PostgreSQL pgvector repository', () => {
   beforeAll(async () => {
     if (requiredInCi) throw new Error('RAG_TEST_ADMIN_URL must be set when CI=true');
     admin = new Pool({ connectionString: adminUrl });
+    ignoreTeardownErrors(admin);
     await admin.query(`create database ${quote(database)}`);
     databaseCreated = true;
     const url = new URL(adminUrl!);
     url.pathname = `/${database}`;
     pool = new Pool({ connectionString: url.toString() });
+    ignoreTeardownErrors(pool);
     // Run every migration twice: the runner has no history ledger, so each file must be safe to rerun.
     for (let run = 0; run < 2; run++) {
       for (const file of ['001_rag.sql', '002_document_dates.sql', '003_chunk_reuse.sql', '004_document_text.sql']) {
